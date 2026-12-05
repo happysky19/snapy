@@ -63,6 +63,23 @@ options:
       Reconstruct vertical velocity at open faces next to a shallow 2-D
       height field using the stationary level-set condition. For dry
       Cartesian embedded gravity on uniform horizontal spacing.
+  - name: eb_reference_height
+    key: eb-reference-height
+    type: "list[double]"
+    default: []
+    read: if_present
+    doc: >-
+      Strictly increasing heights of a temperature profile that embedded
+      gravity holds at rest; empty keeps the isothermal reference at Tref.
+  - name: eb_reference_temperature
+    key: eb-reference-temperature
+    type: "list[double]"
+    default: []
+    read: if_present
+    doc: >-
+      Temperatures at eb-reference-height, linear in x1 between them and
+      constant beyond. The reference pressure, Pref at x1min, is integrated
+      exactly in each layer. Level-set boundaries only.
   - {name: precision, key: precision, type: string, default: float64, doc: "Dynamics precision: float64 or float32."}
   - name: conserve_axial_momentum
     key: conserve-axial-momentum

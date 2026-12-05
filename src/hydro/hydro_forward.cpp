@@ -1029,7 +1029,8 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     auto normal = area / torch::where(norm > 0., norm, 1.);
     auto wall = cut->wall_state();
     if (eg) {
-      for (int row : {IDN, IPR}) wall[row].mul_(eg->wall_sigma);
+      wall[IDN].mul_(eg->wall_rho_sigma);
+      wall[IPR].mul_(eg->wall_sigma);
       if (eg->topography) eg->topography->apply(wall, w, *cut, *eg);
     }
     if (picorr) _eb_wall_state = wall.clone();

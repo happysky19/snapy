@@ -10,7 +10,10 @@
 namespace snap {
 class MeshBlockImpl;
 
-// Dry isothermal reference, sampled at fluid-volume and open-face centroids.
+// Dry hydrostatic reference, sampled at fluid-volume and open-face centroids:
+// isothermal at Tref, or the T(z) of dynamics/eb-reference-temperature.
+// sigma = p / pref and rho_sigma = rho * rt / pref of the reference; they
+// coincide when it is isothermal.
 // E denotes gas energy; the conservative transport variable is E + rho*phi.
 struct EBGravity {
   explicit EBGravity(MeshBlockImpl const& block);
@@ -23,7 +26,8 @@ struct EBGravity {
   double g, pref, rt;
   std::shared_ptr<HeightGraphPressure> topography;
   std::shared_ptr<HeightGraphVelocity> terrain_velocity;
-  torch::Tensor sigma, rho0, energy0, phi, wall_sigma, force0;
-  std::array<torch::Tensor, 3> face_sigma, work_low, work_high;
+  torch::Tensor sigma, rho_sigma, rho0, energy0, phi, wall_sigma,
+      wall_rho_sigma, force0;
+  std::array<torch::Tensor, 3> face_sigma, face_rho_sigma, work_low, work_high;
 };
 }  // namespace snap

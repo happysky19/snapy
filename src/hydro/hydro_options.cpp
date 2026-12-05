@@ -104,6 +104,8 @@ HydroOptions HydroOptionsImpl::clone() const {
   op->x1_mass_covariance() = x1_mass_covariance();
   op->perturbation_flux() = perturbation_flux();
   op->level_set_velocity() = level_set_velocity();
+  op->eb_reference_height() = eb_reference_height();
+  op->eb_reference_temperature() = eb_reference_temperature();
   op->precision() = precision();
   op->conserve_axial_momentum() = conserve_axial_momentum();
   if (grav()) op->grav() = grav()->clone();

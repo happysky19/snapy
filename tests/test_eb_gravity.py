@@ -8,8 +8,15 @@ import snapy
 import torch
 import yaml
 
+# A surface inversion under a 6.5 K/km lapse rate, isothermal below 100 m and
+# above 2000 m.
+INVERSION = {
+    "eb-reference-height": [100.0, 400.0, 2000.0],
+    "eb-reference-temperature": [262.0, 270.0, 259.6],
+}
 
-def make_block(directory, nx3=1):
+
+def make_block(directory, nx3=1, profile=None):
     cfg = {
         "reference-state": {"Tref": 250.0, "Pref": 100000.0},
         "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
@@ -51,22 +58,42 @@ def make_block(directory, nx3=1):
         },
         "integration": {"type": "rk3", "implicit-scheme": 0, "cfl": 0.45},
     }
+    cfg["dynamics"].update(profile or {})
     path = directory / "gravity.yaml"
     path.write_text(yaml.safe_dump(cfg))
     return snapy.MeshBlock(snapy.MeshBlockOptions.from_yaml(str(path)))
 
 
-def check(directory, moving, height_field=False):
-    block = make_block(directory)
-    coord = block.module("coord")
-    z, x, y = [coord.buffer(f"x{i}f") for i in (1, 2, 3)]
+def reference(z, rd, profile):
+    """p and rho at rest, with T linear in z between the profile's nodes."""
+    heights = [0.0] + profile["eb-reference-height"] + [math.inf]
+    temps = profile["eb-reference-temperature"]
+    temps = temps[:1] + temps + temps[-1:]
+    log_p = torch.zeros_like(z)
+    temp = torch.full_like(z, temps[0])
+    for z1, z2, t1, t2 in zip(heights, heights[1:], temps, temps[1:]):
+        lapse = (t2 - t1) / (z2 - z1) if math.isfinite(z2) else 0.0
+        dz = z.clamp(z1, z2) - z1
+        t = t1 + lapse * dz
+        log_p -= 9.81 / rd * (torch.log(t / t1) / lapse if lapse else dz / t1)
+        temp = torch.where(z > z1, t, temp)
+    p = 1.0e5 * torch.exp(log_p)
+    return p, p / (rd * temp)
+
+
+def cosine_hill(block, height_field=False):
+    z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
     _, xx = torch.meshgrid(y, x, indexing="ij")
     surface = 215.0 + 137.0 * torch.cos(math.pi * xx / 2400.0)
     geometry = snapy.EmbeddedBoundaryGeometry
     if height_field:
-        eb = geometry.from_height_field(surface, z, x, y)
-    else:
-        eb = geometry.from_level_set(z - surface.unsqueeze(-1), z, x, y)
+        return geometry.from_height_field(surface, z, x, y)
+    return geometry.from_level_set(z - surface.unsqueeze(-1), z, x, y)
+
+
+def check(directory, moving, height_field=False, profile=None):
+    block = make_block(directory, profile=profile)
+    eb = cosine_hill(block, height_field)
     block.set_embedded_boundary(eb)
     interior = block.part((0, 0, 0), False)[1:]
     alpha = eb.volume_fraction[interior]
@@ -74,8 +101,11 @@ def check(directory, moving, height_field=False):
     rd = 8.31446261815324 / block.module("hydro.eos").species_weight()
     potential = 9.81 * eb.cell_centroid[0]
     w = torch.zeros_like(block.buffer("hydro.D"))
-    w[snapy.kIPR] = 1.0e5 * torch.exp(-potential / (rd * 250.0))
-    w[snapy.kIDN] = w[snapy.kIPR] / (rd * 250.0)
+    if profile:
+        w[snapy.kIPR], w[snapy.kIDN] = reference(eb.cell_centroid[0], rd, profile)
+    else:
+        w[snapy.kIPR] = 1.0e5 * torch.exp(-potential / (rd * 250.0))
+        w[snapy.kIDN] = w[snapy.kIPR] / (rd * 250.0)
     if moving:
         w[snapy.kIV1] = 2.0 * torch.sin(math.pi * eb.cell_centroid[0] / 2400.0)
     fields, time = block.initialize({"hydro_w": w})
@@ -106,7 +136,8 @@ def check(directory, moving, height_field=False):
         .max()
     )
     print(
-        f"moving={moving}, min fluid fraction={alpha[alpha > 0].min():.4g}, "
+        f"moving={moving}, profile={bool(profile)}, "
+        f"min fluid fraction={alpha[alpha > 0].min():.4g}, "
         f"mass, total energy, PE relative changes={error.tolist()}, max speed={speed:.6g}"
     )
     if moving:
@@ -114,6 +145,22 @@ def check(directory, moving, height_field=False):
     else:
         assert speed < 1.0e-9
     assert error[:2].abs().max() < 2.0e-12
+
+
+def check_profile_errors(directory):
+    """Reject a malformed profile, and any profile on a height field."""
+    unsorted = dict(INVERSION, **{"eb-reference-height": [100.0, 2000.0, 400.0]})
+    for profile, height_field, message in (
+        (unsorted, False, "strictly increasing"),
+        (INVERSION, True, "level-set boundary"),
+    ):
+        block = make_block(directory, profile=profile)
+        try:
+            block.set_embedded_boundary(cosine_hill(block, height_field))
+        except RuntimeError as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError(f"accepted {profile}, height_field={height_field}")
 
 
 def check_wall_pressure(directory, curvature):
@@ -203,6 +250,8 @@ if __name__ == "__main__":
         for moving in (False, True):
             check(Path(directory), moving)
             check(Path(directory), moving, height_field=True)
+            check(Path(directory), moving, profile=INVERSION)
+        check_profile_errors(Path(directory))
         for curvature in (0.0, 0.00002):
             check_wall_pressure(Path(directory), curvature)
         check_saddle(Path(directory))

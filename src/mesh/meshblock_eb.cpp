@@ -2,6 +2,8 @@
 // consumed by weighted state redistribution.
 #include <kintera/constants.h>
 
+#include <algorithm>
+#include <functional>
 #include <kintera/thermo/thermo.hpp>
 #include <snap/eb/gravity.hpp>
 #include <snap/eb/redistribution.hpp>
@@ -378,8 +380,21 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
         "covariance or passive scalars");
     TORCH_CHECK(
         e->thermo() && e->thermo()->Tref() > 0. && e->thermo()->Pref() > 0.,
-        "embedded gravity requires positive isothermal reference-state Tref "
-        "and Pref");
+        "embedded gravity requires positive reference-state Tref and Pref");
+    const auto& zs = phydro->options->eb_reference_height();
+    const auto& ts = phydro->options->eb_reference_temperature();
+    TORCH_CHECK(
+        zs.size() == ts.size() && zs.size() != 1 &&
+            std::adjacent_find(zs.begin(), zs.end(), std::greater_equal<>()) ==
+                zs.end() &&
+            std::all_of(ts.begin(), ts.end(), [](double t) { return t > 0.; }),
+        "dynamics/eb-reference-height and eb-reference-temperature "
+        "need equal lengths, at least two strictly increasing heights "
+        "and positive temperatures");
+    TORCH_CHECK(zs.empty() || !g.height.defined(),
+                "a dynamics/eb-reference-temperature profile needs a "
+                "level-set boundary; the height-field wall pressure assumes "
+                "an isothermal reference");
   }
   TORCH_CHECK(
       !phydro->options->diffusion(),

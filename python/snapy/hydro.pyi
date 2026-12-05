@@ -125,6 +125,27 @@ class HydroOptions:
     def level_set_velocity(self, value: bool) -> "HydroOptions": ...
 
     @overload
+    def eb_reference_height(self) -> List[float]:
+        """Strictly increasing heights of a temperature profile that embedded
+        gravity holds at rest; empty keeps the isothermal reference at Tref.
+        Deck key `dynamics/eb-reference-height`."""
+        ...
+
+    @overload
+    def eb_reference_height(self, value: List[float]) -> "HydroOptions": ...
+
+    @overload
+    def eb_reference_temperature(self) -> List[float]:
+        """Temperatures at eb-reference-height, linear in x1 between them and
+        constant beyond. The reference pressure, Pref at x1min, is
+        integrated exactly in each layer. Level-set boundaries only. Deck
+        key `dynamics/eb-reference-temperature`."""
+        ...
+
+    @overload
+    def eb_reference_temperature(self, value: List[float]) -> "HydroOptions": ...
+
+    @overload
     def precision(self) -> str:
         """Dynamics precision: float64 or float32. Deck key
         `dynamics/precision`."""
