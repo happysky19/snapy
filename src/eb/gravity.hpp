@@ -35,5 +35,13 @@ struct EBGravity {
   std::shared_ptr<HeightGraphVelocity> terrain_velocity;
   torch::Tensor sigma, rho0, energy0, phi, wall_sigma, force0;
   std::array<torch::Tensor, 3> face_sigma, work_low, work_high;
+  //! per reflecting x1 wall (lower, upper): the cubic continuation weights
+  //! of q - q_wall_cell, (nghost, 3, nc3, nc2), and the columns whose four
+  //! wall cells hold fluid at distinct heights; undefined: mirror only
+  std::array<torch::Tensor, 2> wall_coeff, wall_open;
+
+ private:
+  //! continue q's density and pressure rows into the ghosts of x1 wall side
+  void continue_wall(torch::Tensor q, int side) const;
 };
 }  // namespace snap
