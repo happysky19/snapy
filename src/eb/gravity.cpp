@@ -1,5 +1,8 @@
 #include "gravity.hpp"
 
+#include <cstdlib>
+#include <string>
+
 #include <kintera/thermo/thermo.hpp>
 #include <snap/mesh/meshblock.hpp>
 
@@ -69,6 +72,15 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
   force0.mul_(inv);
 }
 
+// DIAGNOSTIC ONLY (happysky19/snapy#10): SNAP_DIAG_EBGHOST=extrap
+static bool diag_extrapolate_ghosts() {
+  static const bool on = [] {
+    const char* v = std::getenv("SNAP_DIAG_EBGHOST");
+    return v && std::string(v) == "extrap";
+  }();
+  return on;
+}
+
 Tensor EBGravity::normalized(Tensor const& w, MeshBlockImpl const& b) const {
   auto q = w.clone();
   for (int row : {IDN, IPR}) {
@@ -83,6 +95,24 @@ Tensor EBGravity::normalized(Tensor const& w, MeshBlockImpl const& b) const {
       int n = sigma.size(axis);
       if (n == 1 || !is_reflecting(boundaries[face])) continue;
       bool upper = face % 2;
+      if (diag_extrapolate_ghosts()) {
+        // DIAGNOSTIC ONLY (happysky19/snapy#10): fill the ghosts by quartic
+        // extrapolation of the five nearest interior cells (uniform spacing)
+        // instead of mirroring q.
+        auto src = q[row].narrow(axis, upper ? n - ng - 5 : ng, 5);
+        for (int g = 0; g < ng; ++g) {
+          double x = upper ? 5.0 + g : -(g + 1.0);
+          auto acc = torch::zeros_like(src.select(axis, 0));
+          for (int j = 0; j < 5; ++j) {
+            double wj = 1.;
+            for (int m = 0; m < 5; ++m)
+              if (m != j) wj *= (x - m) / static_cast<double>(j - m);
+            acc = acc + wj * src.select(axis, j);
+          }
+          q[row].select(axis, upper ? n - ng + g : ng - 1 - g).copy_(acc);
+        }
+        continue;
+      }
       q[row]
           .narrow(axis, upper ? n - ng : 0, ng)
           .copy_(q[row].narrow(axis, upper ? n - 2 * ng : ng, ng).flip({axis}));
