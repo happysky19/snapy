@@ -23,6 +23,7 @@ namespace {
 //! row names: rho, then the species as the gridded outputs name them
 std::vector<std::string> row_names(MeshBlockImpl* pmb, int64_t nrows) {
   std::vector<std::string> names = {"rho"};
+  if (nrows == 1) return names;
   std::stringstream species(get_hydro_names(pmb));
   for (std::string s; std::getline(species, s, ';');)
     names.push_back(sanitize_netcdf_name(s));
