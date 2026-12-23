@@ -8,7 +8,7 @@ $\sigma_f=\pm1$, areas $A_f$ and volumes $V_c$, each mass or species row leaves
 $$R=\sum_{c\in B}V_c\,(u^{\rm end}_c-u^{\rm start}_c)+\sum_{f\in\partial B}\sigma_fA_fX_f-\sum_{c\in B}V_cC_c .$$
 
 In exact arithmetic $R=0$. This page derives how far rounding can move it, $|R|\le B_{\rm state}+B_{\rm
-register}+B_{\rm sum}$. `tests/test_face_flux.py` forms the three terms beside a run and holds $R$ to them.
+register}+B_{\rm sum}$, plus $B_{\rm filter}$ with the acoustic filter. `tests/test_face_flux.py` forms the three terms beside a run and holds $R$ to them.
 They are worst-case bounds: every rounding is counted with its largest size and one sign.
 
 **Notation.** $\mathsf u=\varepsilon/2$ is the unit round-off, $\mathsf u_{64}=2^{-53}$, $\mathsf
@@ -76,7 +76,35 @@ $$B_{\rm sum}=\mathsf u_{64}\Big[(N+1)\sum_{f\in\partial B}A_fG_f+2\sum_{c\in B}
 The test's corrections have one sign per cell and row (a deficit is filled, its donors pay), so there
 $D_c=|C_c|$.
 
-## 5. What the bound does not cover
+## 5. Acoustic filter, 3-D grids
+
+`dynamics.acoustic-filter` changes $\delta u$ after the transport. On a 3-D grid it joins only cells that share a
+face. Cell $i$ receives from its neighbour $j$
+
+$$f_{ij}=\lambda\,\mu'\,\mathrm{clamp}(r_j-r_i)\,\min(1,V_j/V_i),\qquad
+V_if_{ij}=-V_jf_{ji}=\lambda\mu'\,\mathrm{clamp}(r_j-r_i)\,\min(V_i,V_j)\equiv m_f ,$$
+
+split into dry air and species by the donor's mass fractions. $r$, the donor limits and $V$ in the ghosts are the
+neighbour's own values, so $m_f$ is one number per face. The register's total takes $m_f/(A_f\Delta t)$, and the fold
+of section 1 weighs it as it weighs the transport. With $q_f=|m_f|/(A_f\Delta t)$ per row, $n_s$ species,
+$Q_c=\Sigma_fA_fq_f$ over the faces of cell $c$, and $P_c$ now the transport alone:
+
+- **In the cell.** The kernel forms $f_{ij}$ with 5 roundings and a species share with 6. The dry share subtracts
+  the $n_s$ species shares, at most $11+n_s$. Adding the six pairs takes 5 more, adding to $\delta u$ one, and
+  $w_2\delta u$ two: $19+n_s$. In FP32 the two volumes and $\lambda$ are rounded first and $w_2\delta u$ takes
+  two more: $24+n_s$.
+- **On the face.** The post forms $m_f/(A_f\Delta t)$ with 6 roundings, the species share with 7 and the dry
+  share with at most $14+n_s$. In FP32 the area, the volume, $\lambda\mu'$ and $\Delta t$ are rounded first: $18+n_s$. Adding
+  it to the total rounds $|T_f|$ once.
+
+$$B_{\rm filter}=\mathsf u\sum_{\rm steps}\sum_sc_sw_{2,s}\,\Delta t\Big[k_c\sum_{c\in B}Q_c+\sum_{f\in\partial
+B}A_f\big(k_fq_f+|T_f|\big)\Big],\quad (k_c,k_f)=(19+n_s,14+n_s)\ \text{or}\ (24+n_s,18+n_s).$$
+
+The test takes $q_f$ from the difference of the register totals of two runs, with and without the output. In a plane
+or a column the filter also joins cells two and three apart and across diagonals. No single face carries those
+transfers, and the output refuses the combination.
+
+## 6. What the bound does not cover
 
 - **Vertical implicit correction.** Its species transfers enter the register as a prefix sum over the column,
   whose rounding is not in the terms above. The test reports $R$ for it and does not hold it to $B$.
