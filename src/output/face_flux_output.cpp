@@ -33,6 +33,17 @@ std::vector<std::string> row_names(MeshBlockImpl* pmb, int64_t nrows) {
   return names;
 }
 
+//! the dtype of the vertical implicit solve, "none" without one
+std::string implicit_precision(MeshBlockImpl* pmb) {
+  auto const& hydro = *pmb->phydro;
+  if (!hydro.picorr) return "none";
+  auto const& row = pmb->policy.row(Quantity::kImplicit);
+  if (row.compute == torch::kFloat64) return "float64";
+  bool retries =
+      row.compute != row.storage && hydro.options->icorr()->fallback_fp64();
+  return retries ? "float32, failed columns float64" : "float32";
+}
+
 //! one file: define everything, then put, every call checked
 class FaceFluxFile {
  public:
@@ -101,7 +112,8 @@ class FaceFluxFile {
 };
 
 void write_face_flux(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
-                     int file_number, FaceFluxRecord const& r) {
+                     int file_number, FaceFluxRecord const& r,
+                     int64_t mean_samples) {
   using torch::indexing::Slice;
   auto ctx = make_write_context(pmb);
   char number[6];
@@ -247,7 +259,8 @@ void write_face_flux(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
          "prim_stat and scalar_stat means of an output with the same dt weight "
          "each make_outputs sample by the time since the previous make_outputs "
          "(right endpoint); that is the accepted dt only when make_outputs "
-         "runs once per accepted step");
+         "runs once per accepted step, when mean_samples = accepted_steps");
+  f.integer("mean_samples", mean_samples);
   f.text("budget",
          "sum_B vol (u_end - u_start) = - sum_dB outward area xfer + sum_B vol "
          "eoscorr; outward = +1 on a cell's upper face, -1 on its lower; xfer1 "
@@ -257,11 +270,15 @@ void write_face_flux(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
          "call), passive scalars, changes made outside snapy");
   f.text("side_names",
          "x2 lower (L), x2 upper (R), x3 lower (B), x3 upper (T)");
-  f.text("precision",
-         pmb->policy.fp32_perturbation()
-             ? "FP32 state and FP32 step fields, widened exactly and summed in "
-               "FP64"
-             : "FP64 state and step fields");
+  auto solve = implicit_precision(pmb);
+  std::string precision =
+      pmb->policy.fp32_perturbation()
+          ? "FP32 state and FP32 step fields, widened exactly and summed in "
+            "FP64"
+          : "FP64 state and step fields";
+  if (solve != "none") precision += "; implicit solve in " + solve;
+  f.text("precision", precision);
+  f.text("implicit_precision", solve);
   f.integer("rank", ctx.rank);
   f.integer("panel", ctx.cubed_sphere ? ctx.location.face : -1);
   f.number("x2_panel_shift", shift[1]);
@@ -305,7 +322,12 @@ void FaceFluxOutput::bind(MeshBlockImpl* pmb) {
 
 void FaceFluxOutput::AccumulateStats(Variables const& vars,
                                      double current_time) {
-  if (!_consumer.started()) _consumer.start(*_block, vars, current_time);
+  // the calls a mean of an output with this dt samples (OutputType's rule)
+  if (!_consumer.started())
+    _consumer.start(*_block, vars, current_time);
+  else if (current_time > _last_time)
+    _mean_samples += 1;
+  _last_time = current_time;
 }
 
 void FaceFluxOutput::observe(MeshBlockImpl const* pmb, Variables const& vars,
@@ -320,8 +342,10 @@ void FaceFluxOutput::write_output_file(MeshBlockImpl* pmb,
   if (final_write) return;  // as the means: no partial last interval
   _consumer.flush(*pmb, vars, time);
 #ifdef NETCDFOUTPUT
-  write_face_flux(pmb, *options, file_number, _consumer.record());
+  write_face_flux(pmb, *options, file_number, _consumer.record(),
+                  _mean_samples);
 #endif
+  _mean_samples = 0;
 }
 
 }  // namespace snap

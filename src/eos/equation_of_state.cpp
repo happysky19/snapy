@@ -485,6 +485,9 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     // runs between a stage's entry and its reconstruction, so without it two
     // blocks see different columns across their shared face (#474). A failure
     // is the owner's to report. An exchange follows the whole-column calls.
+    // Across the periodic x3 wrap of a spherical-polar grid the ghost widths
+    // (dx3f) are rounded apart from the owner's, so there a repair can leave
+    // the two columns, and any row of the fluxes, different by round-off.
     std::vector<Cells> ghosts;
     if (!whole_column) {
       auto const& c = pcoord->options;
