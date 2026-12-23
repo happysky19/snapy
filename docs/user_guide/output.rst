@@ -221,10 +221,14 @@ accepted step either way.
 limiter call inside it), passive scalars, and changes made to the state outside
 snapy. With those active the budget is off by what they did.
 
+**Acoustic filter.** With ``dynamics.acoustic-filter`` on a 3-D grid, ``xfer``
+contains the mass and species the filter exchanges between neighbouring cells.
+In a plane or a column the filter also moves mass between cells that share no
+face, and the output refuses to run with it.
+
 **Refused at setup:** embedded boundaries (at the first ``make_outputs``),
-``dynamics.acoustic-filter`` (it moves mass and species outside the face
-fluxes), integrators other than ``rk1``, ``rk2``, ``rk3`` and ``rk3s4``, and a
-device without float64.
+``dynamics.acoustic-filter`` in a plane or a column, integrators other than
+``rk1``, ``rk2``, ``rk3`` and ``rk3s4``, and a device without float64.
 
 Device-resident fields. The sink takes the fields where the model holds them:
 on a CUDA run with an ADIOS2 built with CUDA every field is Put from device

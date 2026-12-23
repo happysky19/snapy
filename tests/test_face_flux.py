@@ -41,7 +41,7 @@ def load(name):
 
 def sphere_deck(nb=1, scheme="rk3", precision="float64", execution="eager",
                 face_flux=True, budget=False, dt=1.0, sed=True, implicit=0,
-                perturbation=False):
+                perturbation=False, cfl=0.5):
     d = load("test_cubed_sphere_cell_volume.yaml")
     card = load("test_fix_vapor_volume.yaml")
     d["species"] = card["species"]
@@ -56,6 +56,9 @@ def sphere_deck(nb=1, scheme="rk3", precision="float64", execution="eager",
     if perturbation:
         d["dynamics"].update({"perturbation": True, "reference-column": {
             "pressure": 1.0e5, "height": [6.0e6, 6.02e6], "temperature": [300., 300.]}})
+    if cfl > 0.7:  # the 3-D filter acts above it
+        d["dynamics"]["acoustic-filter"] = True
+        d["integration"]["cfl"] = cfl
     if sed:
         d["sedimentation"] = {"radius": {}, "density": {}, "const-vsed": {"rain": -20.0}}
     d["integration"].update({"type": scheme, "implicit-scheme": implicit,
@@ -97,7 +100,7 @@ class Run:
         return oracle.read(os.path.join(self.dir, f"ff.block*.out{fid}.{n:05d}.nc"))
 
 
-def sphere_state(run, species=3):
+def sphere_state(run, species=3, tracer=False):
     """winds across every seam"""
     state = []
     for b in run.blocks:
@@ -121,6 +124,8 @@ def sphere_state(run, species=3):
             for row in (5, 7):
                 w[row] = torch.where(edge, w[row] * 1.e-9, w[row])
         state.append({"hydro_w": w.to(run.device)})
+        if tracer:
+            state[-1]["scalar_r"] = (1. + 0.5 * torch.sin(4 * x2 + x3))[None].to(run.device)
     out = run.mesh.initialize(state)
     return out[0] if isinstance(out, tuple) else out
 
@@ -142,8 +147,11 @@ class Bound:
     """the worst case of docs/derivations/face-flux-budget.md, per cell and per
     face, summed stage by stage beside the run"""
 
-    def __init__(self, run, fp32=False):
+    def __init__(self, run, fp32=False, twin=None):
+        """twin: the same run without the output, whose register totals lack the
+        acoustic filter's transfers"""
         self.run, self.fp32, self.eps = run, fp32, 2.**-24 if fp32 else 2.**-53
+        self.twin, self.moved = twin, {}  # {rank: the filter's part of xfer1..3}
         w1 = [w[1] for w in run.weights]
         self.later = [float(np.prod(w1[s + 1:])) for s in range(len(w1))]
         self.cell, self.gross, self.area, self.vol = [], [], [], []
@@ -166,17 +174,40 @@ class Bound:
         w0, w1, w2 = self.run.weights[s]
         for i, b in enumerate(self.run.blocks):
             u0, us = self.u0[i], self.us[i]
-            T = [mass_rows(owned(b, b.buffer(f"hydro.F{d}"), d)).abs() for d in (1, 2, 3)]
-            p = torch.zeros_like(u0)
-            for d in (1, 2, 3):
-                f, ax = T[d - 1] * self.area[i][d - 1], 4 - d
-                n = f.shape[ax]
-                p += f.narrow(ax, 0, n - 1) + f.narrow(ax, 1, n - 1)
+            totals = lambda r: [mass_rows(owned(r.blocks[i], r.blocks[i].buffer(f"hydro.F{d}"), d))
+                                for d in (1, 2, 3)]
+
+            def around(faces):
+                """per cell, the sum of area * face value over its faces"""
+                p = torch.zeros_like(u0)
+                for d in (1, 2, 3):
+                    f, ax = faces[d - 1] * self.area[i][d - 1], 4 - d
+                    n = f.shape[ax]
+                    p += f.narrow(ax, 0, n - 1) + f.narrow(ax, 1, n - 1)
+                return p
+
+            T = totals(self.run)
+            Q = [torch.zeros_like(t) for t in T]
+            if self.twin:
+                plain = totals(self.twin)
+                Q = [(t - f).abs() for t, f in zip(T, plain)]
+                part = [self.later[s] * w2 * dt * (t - f) for t, f in zip(T, plain)]
+                self.moved[i] = [a + b for a, b in zip(self.moved.get(i, [0.] * 3), part)]
+                p = around([f.abs() for f in plain])
+            else:
+                p = around([t.abs() for t in T])
+            T = [t.abs() for t in T]
             if self.fp32:
                 e = ((2 + 5 * w1) * u0 + 5 * w1 * us) * self.vol[i] + 13 * w2 * dt * p
             else:
                 e = 3 * (w0 * u0 + w1 * us) * self.vol[i] + 8 * w2 * dt * p
             G = [self.later[s] * w2 * dt * t for t in T]
+            if self.twin:  # the filter: its kernel in the cells, its post on the faces
+                ny = u0.shape[0] - 1
+                e += (24 + ny if self.fp32 else 19 + ny) * w2 * dt * around(Q)
+                k = 3 * len(self.run.weights) + 1 if self.fp32 else 2 * len(self.run.weights) + 1
+                more = 18 + ny if self.fp32 else 14 + ny
+                G = [g + self.later[s] * w2 * dt * (t + more * q) / k for g, t, q in zip(G, T, Q)]
             if len(self.cell) <= i:
                 self.cell.append(torch.zeros_like(e))
                 self.gross.append([torch.zeros_like(g) for g in G])
@@ -354,6 +385,65 @@ def same(a, b, what):
                 equal = (v == fb[r][name]).all() if isinstance(v, np.ndarray) else v == fb[r][name]
                 assert equal, (what, "block", r, name)
     print(f"  {what}: bitwise equal")
+
+
+def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False, tracer=False):
+    """with the 3-D acoustic filter: the state is the plain run's at every stage,
+    and the filter's transfers are in the files, so the boxes still close"""
+    what = f"{device} {execution} nb{nb} filter" + (f" vic{implicit}" if implicit else "") \
+        + (f" perturbation {form}" if form else "") + (" tracer" if tracer else "")
+    fp32 = form == "float32"
+
+    def deck(on):
+        d = sphere_deck(nb, execution=execution, face_flux=on, dt=3., cfl=1.2,
+                        implicit=implicit, perturbation=bool(form), precision=form or "float64")
+        if tracer:  # the filter then runs after the tracers' transport
+            d["scalar"] = {"nvar": 1, "names": ["dye"], "reconstruct": {"type": "weno5"},
+                           "riemann-solver": {"type": "upwind"}}
+        return d
+
+    run, twin = Run(deck(True), device, redo=redo), Run(deck(False), device, redo=redo)
+    state, plain = (sphere_state(r, tracer=tracer) for r in (run, twin))
+    run.mesh.make_outputs(state, 0.)
+    bound = Bound(run, fp32, twin)
+    for n in range(3):
+        if redo and n == 1:  # a rejected attempt leaves nothing
+            for r, v in ((run, state), (twin, plain)):
+                for s in range(3):
+                    r.mesh.forward(v, 300., s)
+                assert r.mesh.check_redo(v) == 1, "the long step was accepted"
+        for s in range(3):
+            bound("before", s, 1., state)
+            run.mesh.forward(state, 1., s)
+            twin.mesh.forward(plain, 1., s)
+            assert all(torch.equal(a[k], b[k]) for a, b in zip(state, plain)
+                       for k in ("hydro_u", "hydro_w")), (what, "the output changed the state")
+            bound("after", s, 1., state)
+        assert run.mesh.check_redo(state) == 0 and twin.mesh.check_redo(plain) == 0
+        run.time += 1.
+        run.mesh.make_outputs(state, run.time)
+    blocks = run.file(1)
+    check_seams(blocks, what)
+    check_boxes(blocks, bound, what, gate=not fp32 and not implicit)
+    if execution == "cuda-graph":
+        report = run.mesh.execution_report()
+        assert report["eager"] == 0 and report["captures"] == 3 * len(run.blocks), report
+    # the same boxes without the filter's part of xfer miss by far
+    least = np.inf
+    for name, box in boxes_of(blocks):
+        for m, row in enumerate(oracle.rows(blocks[0])):
+            lost = oracle.fsum([
+                s[s != 0] * (b[f"area{d}"] * bound.moved[r][d - 1][m].cpu().numpy())[s != 0]
+                for r, b in blocks.items() for d in (1, 2, 3)
+                for s in [oracle.canonical_faces(blocks, box, r, d)]])
+            least = min(least, abs(lost) / sum(bound.of(blocks, box, row)))
+    # the worst-case FP32 bound can exceed the filter's part of a small box
+    assert least > (0 if fp32 else 1e6), (what, least)
+    print(f"  {what}: state bitwise equal without the output; every box needs the filter's "
+          f"transfer, at least {least:.1e} B of it")
+    run.close()
+    twin.close()
+    return [blocks]
 
 
 def dry_floor(device):
@@ -548,7 +638,12 @@ def refusals():
     refused("does not implement 'precision'",
             lambda d: d["outputs"][0].update(precision="float32"))
     refused("does not combine", lambda d: d["outputs"][0].update(combine=True))
-    refused("acoustic-filter", lambda d: d["dynamics"].update({"acoustic-filter": True}))
+
+    def plane(d):  # there the filter joins cells two and three apart
+        d.update(slab_deck())
+        d["dynamics"]["acoustic-filter"] = True
+
+    refused("acoustic-filter on 3-D", plane)
     from snapy import EmbeddedBoundaryGeometry
 
     run = Run(slab_deck(), "cpu")
@@ -590,6 +685,16 @@ def main():
     same(runs[0], runs[-1], f"{device} FP32 state: {modes[0]} and {modes[-1]}")
     closure(device, nb=2, execution=modes[0], form="float32")
     key_off_state(device, modes[0], "float32")
+    runs = [acoustic(device, execution=m) for m in modes]
+    same(runs[0], runs[-1], f"{device} filter: {modes[0]} and {modes[-1]}")
+    same(runs[0], acoustic(device, execution=modes[0], redo=True),
+         f"{device} filter: a retried and a plain run")
+    acoustic(device, nb=2, execution=modes[0])
+    acoustic(device, nb=2, execution=modes[0], form="float64")
+    acoustic(device, tracer=True)
+    acoustic(device, execution=modes[0], implicit=9)  # reported
+    runs = [acoustic(device, execution=m, form="float32") for m in modes]  # reported
+    same(runs[0], runs[-1], f"{device} filter, FP32 state: {modes[0]} and {modes[-1]}")
     dry_floor(device)
     whole_domain(device)
     retry_leaves_nothing(device, modes[0])
