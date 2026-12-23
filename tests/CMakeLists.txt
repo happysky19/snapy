@@ -697,6 +697,8 @@ snapy_add_python_test(test_face_flux TIMEOUT 900
                       LABELS "python;hydro;cubed-sphere;output" ARGS --device cpu)
 snapy_add_python_test(test_face_flux_cuda SCRIPT test_face_flux.py TIMEOUT 1200
                       LABELS "python;hydro;cubed-sphere;output" ARGS --device cuda)
+# a species repair at the stage entry reaches the neighbour's ghosts
+snapy_add_python_test(test_entry_limiter_block_face TIMEOUT 300 LABELS "python;hydro;eos")
 snapy_add_python_test(test_graph_builtin_forcing TIMEOUT 900 LABELS "python;hydro;forcing")
 snapy_add_python_test(test_graph_radial_dt TIMEOUT 300 LABELS "python;hydro;forcing")
 # the shipped dry Straka (ideal-gas, lmars; 1 and 2 blocks; no forcing) captures
