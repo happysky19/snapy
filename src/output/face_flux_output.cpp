@@ -195,8 +195,9 @@ void write_face_flux(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
     }
     if (r.sed.defined()) {
       int v = f.var("sed1_" + name, faces(1), owned(r.sed[m], 1), "kg m^-2",
-                    "settling part of xfer1_" + name +
-                        ", already contained in it: do not add");
+                    "part of xfer1_" + name +
+                        " due to settling, already inside it: do not add it "
+                        "again; xfer1 - sed1 is the rest");
       f.text("sign", "positive toward +x1 of this block", v);
     }
     int v = f.var("eoscorr_" + name, cells, owned(r.limiter[m], 0), "kg m^-3",
@@ -264,7 +265,12 @@ void write_face_flux(MeshBlockImpl* pmb, OutputOptionsImpl const& op,
   f.text("budget",
          "sum_B vol (u_end - u_start) = - sum_dB outward area xfer + sum_B vol "
          "eoscorr; outward = +1 on a cell's upper face, -1 on its lower; xfer1 "
-         "contains sed1");
+         "is the full x1 transfer, settling included, so sed1 does not enter");
+  f.text("xfer_terms",
+         "every row: the advective flux after the positivity limiter and, on a "
+         "3-D grid, the acoustic filter's exchange; xfer1 also the vertical "
+         "implicit correction (the filter then acts in x2 and x3 only) and, in "
+         "the rows of settling species, the settling flux (sed1)");
   f.text("not_recorded",
          "forcing, saturation adjustment, chemistry (with its own limiter "
          "call), passive scalars, changes made outside snapy");

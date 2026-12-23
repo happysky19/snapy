@@ -290,9 +290,17 @@ def check_seams(blocks, what):
     return copies
 
 
-def check_boxes(blocks, bound, what, corrected=(), gate=True):
-    """|R| <= B for every box and row; the correction is needed where it acts"""
-    worst = 0.
+def gated(blocks):
+    """only an FP64 state and, if there is one, an FP64 implicit solve can fail
+    the budget, by the files' own metadata"""
+    return all(b["@precision"].startswith("FP64 state")
+               and b["@implicit_precision"] in ("none", "float64") for b in blocks.values())
+
+
+def check_boxes(blocks, bound, what, corrected=()):
+    """|R| <= B for every box and row of one interval; the correction is needed
+    where it acts"""
+    worst, gate = 0., gated(blocks)
     for name, box in boxes_of(blocks):
         for row in oracle.rows(blocks[0]):
             R, x = oracle.residual(blocks, box, row)
@@ -348,7 +356,8 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
                 assert (sed[..., [0, -1]] == 0).all() and (b["xfer1_rain"][..., [0, -1]] == 0).all()
                 assert not any(b[f"sed1_{row}"].any() for row in ("rho", "vapor", "cloud"))
             hit = ("vapor", "rain") if bad and len(files) == 2 else ()
-            check_boxes(last, bound, what, hit, gate=not fp32)
+            assert gated(last) == (not fp32)
+            check_boxes(last, bound, what, hit)
             for r, b in last.items():
                 assert b["@accepted_steps"] == 3 and b["@accepted_dt_sum"] == 3 * dt
                 assert b["@interval_end"] == run.time == b["@interval_start"] + 3.
@@ -422,7 +431,8 @@ def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False,
         run.mesh.make_outputs(state, run.time)
     blocks = run.file(1)
     check_seams(blocks, what)
-    check_boxes(blocks, bound, what, ("vapor", "rain") if bad else (), gate=not fp32)
+    assert gated(blocks) == (not fp32)
+    check_boxes(blocks, bound, what, ("vapor", "rain") if bad else ())
     if execution == "cuda-graph":
         report = run.mesh.execution_report()
         assert report["eager"] == 0 and report["captures"] == 3 * len(run.blocks), report
@@ -638,7 +648,9 @@ def labels():
         advance(run, state, 1.)
         advance(run, state, 1.)
         run.mesh.make_outputs(state, run.time)
+        assert gated(run.file(1)) == (solve != "float32")
         for b in run.file(1).values():
+            assert "settling included" in b["@budget"] and "sed1" in b["@xfer_terms"]
             assert b["@implicit_precision"] == label, b["@implicit_precision"]
             assert ("implicit solve in " + label in b["@precision"]) == (implicit > 0)
             assert (b["@accepted_steps"], b["@mean_samples"]) == (3, 2)

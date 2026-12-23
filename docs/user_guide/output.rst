@@ -226,8 +226,8 @@ name it.
    * - ``sed1_<row>``
      - ``(x3, x2, x1f)``
      - kg m\ :sup:`-2`
-     - the settling part of ``xfer1_<row>``, already contained in it; only with
-       sedimentation
+     - the part of ``xfer1_<row>`` due to settling, already inside it; only
+       with sedimentation
    * - ``eoscorr_<row>``
      - ``(x3, x2, x1)``
      - kg m\ :sup:`-3`
@@ -260,11 +260,25 @@ mass is ``rho`` plus the species. For a set of cells,
     sum vol (u_end - u_start) = - sum outward area xfer + sum vol eoscorr
 
 over its cells and its boundary faces, with ``outward`` +1 on a cell's upper
-face and -1 on its lower one. ``sed1`` does not enter. The residual is
-round-off; ``docs/derivations/face-flux-budget.md`` bounds it for an FP64 and for
-an FP32 state. With ``implicit-precision: float32`` on an FP64 state it is the
-round-off of that FP32 solve, about 1e-12 to 5e-11 of the mass in the box. The
-default, ``auto``, solves in FP64 there.
+face and -1 on its lower one. The residual is round-off;
+``docs/derivations/face-flux-budget.md`` bounds it, for one output interval,
+for an FP64 and for an FP32 state. With ``implicit-precision: float32`` on an
+FP64 state it is the round-off of that FP32 solve, about 1e-12 to 5e-11 of the
+mass in the box. The default, ``auto``, solves in FP64 there.
+
+**What xfer contains.** ``xfer1`` is the full x1 transfer, settling included, so
+a budget closes from ``xfer1`` alone. ``sed1`` is the part of ``xfer1`` due to
+settling. It is already inside and must not be added again; ``xfer1 - sed1`` is
+the rest. The terms, each only where its process is on:
+
+* the advective flux, after the positivity limiter: every row, ``xfer1`` to
+  ``xfer3``;
+* the acoustic filter's exchange on a 3-D grid: every row, ``xfer1`` to
+  ``xfer3``, but not ``xfer1`` with the vertical implicit correction, where the
+  filter acts in x2 and x3 only;
+* the vertical implicit correction: every row, ``xfer1``;
+* settling: the rows of the settling species, ``xfer1``. It moves no dry air, so
+  ``sed1_rho`` is zero.
 
 **Precision.** The attributes ``precision`` and ``implicit_precision`` name the
 precision of the state, of the step fields and of the vertical implicit solve
