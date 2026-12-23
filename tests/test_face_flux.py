@@ -348,7 +348,7 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
                 assert (sed[..., [0, -1]] == 0).all() and (b["xfer1_rain"][..., [0, -1]] == 0).all()
                 assert not any(b[f"sed1_{row}"].any() for row in ("rho", "vapor", "cloud"))
             hit = ("vapor", "rain") if bad and len(files) == 2 else ()
-            check_boxes(last, bound, what, hit, gate=not fp32 and not implicit)
+            check_boxes(last, bound, what, hit, gate=not fp32)
             for r, b in last.items():
                 assert b["@accepted_steps"] == 3 and b["@accepted_dt_sum"] == 3 * dt
                 assert b["@interval_end"] == run.time == b["@interval_start"] + 3.
@@ -422,8 +422,7 @@ def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False,
         run.mesh.make_outputs(state, run.time)
     blocks = run.file(1)
     check_seams(blocks, what)
-    check_boxes(blocks, bound, what, ("vapor", "rain") if bad else (),
-                gate=not fp32 and not implicit)
+    check_boxes(blocks, bound, what, ("vapor", "rain") if bad else (), gate=not fp32)
     if execution == "cuda-graph":
         report = run.mesh.execution_report()
         assert report["eager"] == 0 and report["captures"] == 3 * len(run.blocks), report
@@ -702,7 +701,7 @@ def main():
         closure(device, nb=2, execution=modes[0], bad=True, redo=redo)
     for scheme in ("rk1", "rk2", "rk3s4"):
         closure(device, scheme=scheme, bad=True)
-    closure(device, execution=modes[0], implicit=9)  # reported: no bound derived
+    closure(device, execution=modes[0], implicit=9)  # held to the explicit bound
     # the perturbation form (#439): an FP64 state is held to the bound; an FP32
     # state is reported beside its own
     closure(device, nb=2, execution=modes[0], form="float64")
@@ -719,7 +718,7 @@ def main():
     acoustic(device, nb=2, execution=modes[0], bad=True)
     acoustic(device, nb=2, execution=modes[0], form="float64")
     acoustic(device, tracer=True)
-    acoustic(device, execution=modes[0], implicit=9)  # reported
+    acoustic(device, execution=modes[0], implicit=9)
     runs = [acoustic(device, execution=m, form="float32") for m in modes]  # reported
     same(runs[0], runs[-1], f"{device} filter, FP32 state: {modes[0]} and {modes[-1]}")
     dry_floor(device)
