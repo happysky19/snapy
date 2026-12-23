@@ -709,6 +709,7 @@ def main():
     runs = [closure(device, execution=m, form="float32", bad=True)[0] for m in modes]
     same(runs[0], runs[-1], f"{device} FP32 state: {modes[0]} and {modes[-1]}")
     closure(device, nb=2, execution=modes[0], form="float32")
+    closure(device, nb=2, execution=modes[0], form="float32", bad=True)
     key_off_state(device, modes[0], "float32")
     runs = [acoustic(device, execution=m) for m in modes]
     same(runs[0], runs[-1], f"{device} filter: {modes[0]} and {modes[-1]}")
