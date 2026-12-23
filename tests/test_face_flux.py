@@ -9,13 +9,21 @@ panel. R is compared with the bound of docs/derivations/face-flux-budget.md,
 B = B_state + B_register + B_sum, formed here stage by stage from the state and
 the register's stage totals.
 
+The CPU run ends with the same decks on one process and on two (Gloo): the files
+are bitwise equal, with shared faces between the processes. That part alone, also
+over UCX, and over UCX on two GPUs (skipped, before a process starts, with fewer):
+
   python test_face_flux.py [--device cpu|cuda]
+  python test_face_flux.py --two-processes [--device cpu|cuda] [--backend gloo|ucx]
 """
 import argparse
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 import torch
@@ -75,7 +83,8 @@ class Run:
         from snapy import Mesh, MeshOptions
 
         os.environ["DEVICE"] = device
-        os.environ["DEVICE_ID"] = "0"
+        gpu = int(os.environ.get("LOCAL_RANK", "0"))  # one per process
+        os.environ["DEVICE_ID"] = str(gpu)
         self.dir = out_dir or tempfile.mkdtemp(prefix="face_flux_", dir=os.getcwd())
         path = os.path.join(self.dir, "deck.yaml")
         with open(path, "w") as f:
@@ -88,7 +97,7 @@ class Run:
         self.weights = WEIGHTS[deck["integration"]["type"]]
         self.mesh = Mesh(op)
         self.blocks = list(self.mesh.blocks)
-        self.device = torch.device(device)
+        self.device = torch.device(device, gpu) if device == "cuda" else torch.device(device)
         for b in self.blocks:
             b.to(self.device)
         self.time = 0.
@@ -696,10 +705,222 @@ def refusals():
     print("  the uncovered configurations are refused")
 
 
+SPLIT_TIMEOUT = 300  # seconds for the two processes: a hang fails here
+
+
+def split_run(case, device, out, per, make_bound=None):
+    """three steps of a small deck with a species repair beside a shared face"""
+    d = sphere_deck(dt=3.) if case == "sphere" else slab_deck()
+    d["outputs"] = [o for o in d["outputs"] if o["type"] == "face_flux"]
+    # verbose, a process of two reports its process group
+    d["distribute"].update({"blocks_per_process": per, "verbose": "RANK" in os.environ})
+    run = Run(d, device, out_dir=out)
+    if case == "sphere":  # bad columns along the panel seams
+        state = sphere_state(run)
+        spoil(run, state)
+    else:  # one bad cell of the lower block, against the interface (#474)
+        state = slab_state(run)
+        for b, v in zip(run.blocks, state):
+            if b.get_layout().options.rank() == 0:
+                v["hydro_u"][ICY, :, 3 + b.options.coord().nx2() - 1, 3 + 4] *= -0.5
+        run.mesh.exchange_ghost_zones(state)
+    run.mesh.make_outputs(state, 0.)
+    bound = make_bound(run) if make_bound else None
+    for _ in range(3):
+        advance(run, state, 1., bound)
+        run.mesh.make_outputs(state, run.time)
+    return run, state, bound
+
+
+def worker(case, device, out):
+    """one of the two processes; says which blocks it held, and where"""
+    run, state, _ = split_run(case, device, out, 3 if case == "sphere" else 1)
+    where = {b.get_layout().options.rank(): str(v["hydro_u"].device)
+             for b, v in zip(run.blocks, state)}
+    run.mesh.finalize(state, run.time)
+    with open(os.path.join(out, "blocks.json"), "w") as f:
+        json.dump(where, f)
+
+
+def launch(case, device, backend, out):
+    """the deck on two processes; {block: process}. Either process's failure, or
+    a hang, fails the test and leaves no process behind"""
+    from test_rank_capture import free_port, kill_tree
+
+    for attempt in range(3):  # another process may take the port first
+        dirs = [os.path.join(out, f"{attempt}p{p}") for p in range(2)]
+        port, procs, logs = str(free_port()), [], [d + ".log" for d in dirs]
+        try:
+            for p in range(2):
+                os.makedirs(dirs[p])
+                # the BACKEND variable selects the backend, not the deck
+                env = dict(os.environ, RANK=str(p), LOCAL_RANK=str(p), WORLD_SIZE="2",
+                           MASTER_ADDR="127.0.0.1", MASTER_PORT=port, BACKEND=backend,
+                           DEVICE=device, OMP_NUM_THREADS="1")
+                with open(logs[p], "w") as log:
+                    procs.append(subprocess.Popen(
+                        [sys.executable, os.path.abspath(__file__), "--device", device,
+                         "--worker", case, "--out", dirs[p]],
+                        env=env, stdout=log, stderr=subprocess.STDOUT))
+            end = time.monotonic() + SPLIT_TIMEOUT
+            while (any(q.poll() is None for q in procs) and time.monotonic() < end
+                   and not any(q.poll() for q in procs)):
+                time.sleep(0.05)
+        finally:
+            codes = [q.poll() for q in procs]
+            for q in procs:
+                kill_tree(q.pid) if q.poll() is None else None
+                q.wait()
+        text = [open(log, errors="replace").read() for log in logs]
+        if codes == [0, 0] or "EADDRINUSE" not in "".join(text):
+            break
+    assert codes == [0, 0], (
+        f"{case}: exit codes {codes} of the two processes (None: stopped here, after "
+        f"the other failed or after {SPLIT_TIMEOUT} s)", *(x[-3000:] for x in text))
+    # what the process group itself reports, so no other backend stood in
+    for x in text:
+        assert f"initialized with backend={backend}, world_size=2" in x, x[-3000:]
+    held = [json.load(open(os.path.join(d, "blocks.json"))) for d in dirs]
+    if device == "cuda":
+        assert [set(h.values()) for h in held] == [{"cuda:0"}, {"cuda:1"}], held
+    return dirs, {int(b): p for p, h in enumerate(held) for b in h}
+
+
+def differences(one, two, shared):
+    """every variable and attribute of every block that is not the same bits"""
+    out = []
+    assert one.keys() == two.keys()
+    for r in one:
+        assert one[r].keys() == two[r].keys(), r
+        for name, v in one[r].items():
+            w = two[r][name]
+            if not isinstance(v, np.ndarray):
+                if v != w:
+                    out.append(f"block {r} {name}: {v} and {w}")
+            elif (v.dtype, v.shape) != (w.dtype, w.shape):
+                out.append(f"block {r} {name}: {v.dtype} {v.shape} and {w.dtype} {w.shape}")
+            elif v.tobytes() != w.tobytes():
+                at = np.argwhere(v != w)
+                sides = [oracle.SIDES[s] for s in shared.get(r, ())
+                         if name.startswith(f"xfer{2 + s // 2}")
+                         and (oracle.plane(v, s) != oracle.plane(w, s)).any()]
+                out.append(f"block {r} {name}: {len(at)} of {v.size} values differ, first at "
+                           f"{at[:1].tolist()}, by at most {np.abs(v - w).max():.3e} of "
+                           f"{np.abs(v).max():.3e}; on faces shared by the processes: {sides}")
+    return out
+
+
+def count_once(blocks):
+    """each shared face has one owner, the block of lower rank (a wrap onto
+    itself aside), so the owned faces are the distinct ones"""
+    stored = owned_faces = shared = 0
+    for r, b in blocks.items():
+        for dim, across in ((2, 0), (3, 1)):
+            if f"owner{dim}" in b:
+                along = b["vol"].shape[across]
+                stored += b[f"owner{dim}"].size * along
+                owned_faces += int(b[f"owner{dim}"].sum()) * along
+        for side in range(4):
+            peer = int(b["peer_rank"][side])
+            if peer < 0:
+                continue
+            flag = [int(q[f"owner{2 + s // 2}"][0 if s % 2 == 0 else -1])
+                    for q, s in ((b, side), (blocks[peer], int(b["peer_side"][side])))]
+            assert flag == [int(r < peer), int(peer < r)], (r, side, peer, flag)
+            shared += b["vol"].shape[0 if side < 2 else 1]
+    assert owned_faces == stored - shared // 2, (owned_faces, stored, shared)
+    return owned_faces, shared // 2
+
+
+def two_processes(device, backend):
+    """one process and two write the same bits, a species repair beside a face
+    that they share included"""
+    from run_exchange_backend import commux_has_cuda_support
+
+    if device == "cuda":  # each process on its own GPU
+        if not build_has_cuda():
+            skip("--two-processes --device cuda: CUDA unavailable")
+        if torch.cuda.device_count() < 2:
+            skip("--two-processes --device cuda needs two visible GPUs, found "
+                 f"{torch.cuda.device_count()}")
+        if not commux_has_cuda_support():
+            skip("--two-processes --device cuda needs UCX: no commux with CUDA support")
+    elif backend == "ucx":
+        try:
+            import commux  # noqa: F401
+        except ImportError:
+            skip("--backend ucx needs UCX: commux is not installed")
+    for case in ("sphere", "slab"):
+        what = f"{device} {backend} {case}, one process and two"
+        out = tempfile.mkdtemp(prefix="split_", dir=os.getcwd())
+        one = os.path.join(out, "one")
+        os.makedirs(one)
+        run, _, bound = split_run(case, device, one, 6 if case == "sphere" else 2,
+                                  Bound if case == "sphere" else None)
+        dirs, process = launch(case, device, backend, out)
+        alone = [run.file(n) for n in (0, 1)]
+        attempt = os.path.basename(dirs[0])[:-1]
+        split = [oracle.read(os.path.join(out, attempt + "[01]", f"ff.block*.out0.{n:05d}.nc"))
+                 for n in (0, 1)]
+        last = split[1]
+        assert process.keys() == last.keys() and set(process.values()) == {0, 1}, process
+        # the sides whose two blocks were on different processes
+        cross = {r: [s for s in range(4) if b["peer_rank"][s] >= 0
+                     and process[int(b["peer_rank"][s])] != process[r]] for r, b in last.items()}
+        assert any(cross.values()), (what, "no face is shared by the two processes", process)
+        off = [d for a, b in zip(alone, split) for d in differences(a, b, cross)]
+        assert not off, (what, len(off), "variables differ", *off[:20])
+        names = [n for n, v in last[0].items() if isinstance(v, np.ndarray)]
+        moved = repaired = 0
+        for r, sides in cross.items():
+            for s in sides:
+                for row in oracle.rows(last[r]):
+                    f = oracle.plane(last[r][f"xfer{2 + s // 2}_{row}"], s)
+                    assert f.any(), (what, r, s, row, "nothing crosses the shared face")
+                    moved += int((f != 0).sum())
+                repaired += int((oracle.plane(last[r]["eoscorr_vapor"], s) != 0).any(1).sum())
+        assert repaired, (what, "no repair beside a face shared by the processes")
+        check_seams(last, what)
+        faces, shared = count_once(last)
+        if case == "sphere":
+            # a face counted twice, or not at all, misses the bound; 1B-5R lies
+            # between the processes
+            panel, side = SEAMS["1B-5R"]
+            assert any(side in cross[r] for r, b in last.items() if b["@panel"] == panel), cross
+            check_boxes(last, bound, what, ("vapor", "rain"))
+        run.close()
+        shutil.rmtree(out)
+        print(f"  {what}: {len(names)} variables of {len(last)} blocks in 2 files bitwise equal; "
+              f"{sum(map(len, cross.values())) // 2} block sides shared by the processes, {moved} "
+              f"nonzero values in their two copies, {repaired} repaired columns beside them; "
+              f"{faces} distinct x2 and x3 faces per level, {shared} shared ones counted once")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
-    device = p.parse_args().device
+    p.add_argument("--two-processes", action="store_true",
+                   help="only the comparison of one process with two")
+    p.add_argument("--backend", choices=("gloo", "ucx"),
+                   help="of the two processes: gloo on the CPU, ucx on CUDA by default")
+    p.add_argument("--worker", help=argparse.SUPPRESS)
+    p.add_argument("--out", help=argparse.SUPPRESS)
+    a = p.parse_args()
+    device, backend = a.device, a.backend or ("ucx" if a.device == "cuda" else "gloo")
+    if a.worker:
+        return worker(a.worker, device, a.out)
+    if device == "cuda" and backend == "gloo":
+        p.error("--backend gloo exchanges CPU tensors only")
+    if a.two_processes:
+        where = tempfile.mkdtemp(prefix=f"face_flux_{device}_{backend}_", dir=os.getcwd())
+        os.chdir(where)
+        try:
+            two_processes(device, backend)
+        finally:
+            os.chdir("..")
+            shutil.rmtree(where)
+        print("PASSED")
+        return
     if device == "cuda" and not build_has_cuda():
         skip("CUDA unavailable")
     where = tempfile.mkdtemp(prefix=f"face_flux_{device}_", dir=os.getcwd())
@@ -741,6 +962,7 @@ def main():
         means(device)
         labels()
         refusals()
+        two_processes(device, backend)
     os.chdir("..")
     shutil.rmtree(where)
     print("PASSED")
