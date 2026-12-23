@@ -125,7 +125,9 @@ the first 100 intervals, where its total reaches up to $3\times10^{-7}$ of the v
 ## 7. What the bound does not cover
 
 - **Vertical implicit correction.** Its species transfers enter the register as a prefix sum over the column,
-  whose rounding is not in the terms above. The test reports $R$ for it and does not hold it to $B$.
+  whose rounding is not in the terms above. The test still holds an FP64 solve to the same $B$: $R$ stays near 0.03 of it,
+  as in the explicit runs, because the Runge-Kutta combine dominates. The posted transfers, prefix sum included, gave at most
+  $2\times10^{-6}$ of $R$ with 1 s steps and 0.15% with 60 s steps (CPU).
 - **Changes the output does not record:** forcing, saturation adjustment, chemistry, changes made outside snapy.
 - **A vertical implicit solve in FP32** (`implicit-precision: float32`) on an FP64 state. Its round-off is FP32's, about
   $10^{-12}$ to $5\times10^{-11}$ of the mass in the box, far above the FP64 bound.
