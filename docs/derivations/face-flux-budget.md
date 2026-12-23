@@ -106,21 +106,24 @@ transfers, and the output refuses the combination.
 
 ## 6. The sum over many intervals
 
-The bound holds for one interval, and the bounds of several add up. So do the residuals. Measured over 200
-intervals of three 1 s steps on the closed sphere, for the six boxes and four rows of the test, one block per panel:
-the residual of one interval does not grow, and the running total grows as $n^p$ with the number of intervals,
+The bound holds for one output interval, and `tests/test_face_flux.py` applies it to each interval separately. A
+residual can fail the test only when the state and the implicit solve, if there is one, are both FP64. For an FP32 state
+it is printed and fails nothing. The running sum of the residual over several intervals is documented here and fails
+nothing either.
 
-| $p$ | CPU | CUDA |
-|---|---|---|
-| FP64, explicit | 0.94 | 0.93 |
-| FP64, vertical implicit correction | 0.92 | 0.96 |
-| FP32 state | 0.64 | 0.39 |
+The FP32 running sum grows like random rounding. The FP64 running sum has a small steady bias and grows close to
+linearly, more slowly for rain. Measured over 200 intervals of three 1 s steps on the closed sphere, for the six boxes
+of the test and one block per panel: the residual of one interval does not grow, and the running sum grows as
+$n^p$ with the number $n$ of intervals, $p=1/2$ for independent roundings and $1$ for a steady one,
 
-($p=1/2$ for independent roundings, $1$ for a steady one.) The FP64 residuals have a small mean, a median of 5 to 7
-standard errors from zero, so their total is nearly steady. The FP32 residuals have none that 200 intervals
-resolve. Their total can still look steady for a while: the vapor row alone gives $p$ = 0.75 (CPU) and 0.73 (CUDA) over
-the first 100 intervals, where its total reaches up to $3\times10^{-7}$ of the vapor in a box, and 0.57 and 0.47 over all
-200, where most of the totals have fallen again.
+| $p$, CPU / CUDA | `rho` | vapor | cloud | rain |
+|---|---|---|---|---|
+| FP64, explicit | 0.99 / 0.97 | 0.96 / 0.97 | 0.95 / 0.95 | 0.76 / 0.75 |
+| FP64, vertical implicit correction | 0.94 / 1.07 | 0.97 / 1.02 | 0.90 / 0.91 | 0.77 / 0.78 |
+| FP32 state | 0.42 / 0.75 | 0.57 / 0.47 | 0.73 / 0.27 | 0.63 / 0.35 |
+
+One run gives a scattered $p$ for a random sum. The mean FP64 residual is 2 to 16 standard errors from zero in every box
+and row, always positive. The FP32 means reach 3.1 standard errors at most and have either sign.
 
 ## 7. What the bound does not cover
 
