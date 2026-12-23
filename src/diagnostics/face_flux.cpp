@@ -49,11 +49,14 @@ void FaceFluxConsumer::request(MeshBlockImpl* pmb) {
   TORCH_CHECK(covered.count(scheme),
               "Output type 'face_flux' does not cover the integrator '", scheme,
               "'; it covers rk1 (euler), rk2, rk3 and rk3s4.");
-  auto const& hydro = *pmb->phydro;
-  TORCH_CHECK(!hydro.options->acoustic_filter(),
-              "Output type 'face_flux' does not cover "
-              "dynamics.acoustic-filter: its pair transfers move mass and "
-              "species outside the face fluxes.");
+  auto& hydro = *pmb->phydro;
+  auto const& cells = *pmb->options->coord();
+  TORCH_CHECK(
+      !hydro.options->acoustic_filter() || (cells.nx2() > 1 && cells.nx3() > 1),
+      "Output type 'face_flux' covers dynamics.acoustic-filter on 3-D "
+      "grids only: in a plane or a column the filter moves mass between "
+      "cells that share no face.");
+  hydro.post_acoustic = hydro.options->acoustic_filter();
   auto& freg = pmb->phydro->flux_register();
   TORCH_CHECK(!torch::Device(pmb->options->device_str()).is_mps(),
               "Output type 'face_flux' needs FP64, which MPS does not have.");
@@ -64,11 +67,10 @@ void FaceFluxConsumer::request(MeshBlockImpl* pmb) {
     freg.request_step_part(1, kSettling);
 
   if (!pmb->limiter_ledger) {  // several outputs share the block's
-    auto const& c = *pmb->options->coord();
     int nvar = hydro.peos->nvar();
     pmb->limiter_ledger = std::make_shared<LimiterLedger>(
         pmb->pintg->stages, nvar,
-        std::array<int64_t, 3>{c.nc3(), c.nc2(), c.nc1()});
+        std::array<int64_t, 3>{cells.nc3(), cells.nc2(), cells.nc1()});
     // the block amount's name now, so its first post grows no captured storage
     freg.monitor().post("eos.limiter", AmountKind::floor,
                         torch::zeros({nvar}, torch::kFloat64), 0.,
