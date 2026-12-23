@@ -76,6 +76,12 @@ $$B_{\rm sum}=\mathsf u_{64}\Big[(N+1)\sum_{f\in\partial B}A_fG_f+2\sum_{c\in B}
 The test's corrections have one sign per cell and row (a deficit is filled, its donors pay), so there
 $D_c=|C_c|$.
 
+**Vertical implicit correction in FP64.** The test holds a run with an FP64 implicit solve to the same $B$. The
+species transfers of the correction enter the register as a prefix sum over the column, whose rounding the terms above
+do not count. It is small: the posted transfers, prefix sum included, gave at most $2\times10^{-6}$ of $R$ with 1 s
+steps and 0.15% with 60 s steps (CPU). $R$ stays near 0.03 of $B$, as in the explicit runs, because the Runge-Kutta
+combine dominates.
+
 ## 5. Acoustic filter, 3-D grids
 
 `dynamics.acoustic-filter` changes $\delta u$ after the transport. On a 3-D grid it joins only cells that share a
@@ -112,9 +118,9 @@ it is printed and fails nothing. The running sum of the residual over several in
 nothing either.
 
 The FP32 running sum grows like random rounding. The FP64 running sum has a small steady bias and grows close to
-linearly, more slowly for rain. Measured over 200 intervals of three 1 s steps on the closed sphere, for the six boxes
-of the test and one block per panel: the residual of one interval does not grow, and the running sum grows as
-$n^p$ with the number $n$ of intervals, $p=1/2$ for independent roundings and $1$ for a steady one,
+linearly. For rain two measurements differ, see below the table. Measured over 200 intervals of three 1 s steps on the
+closed sphere, for the six boxes of the test and one block per panel: the residual of one interval does not grow, and
+the running sum grows as $n^p$ with the number $n$ of intervals, $p=1/2$ for independent roundings and $1$ for a steady one,
 
 | $p$, CPU / CUDA | `rho` | vapor | cloud | rain |
 |---|---|---|---|---|
@@ -122,21 +128,28 @@ $n^p$ with the number $n$ of intervals, $p=1/2$ for independent roundings and $1
 | FP64, vertical implicit correction | 0.94 / 1.07 | 0.97 / 1.02 | 0.90 / 0.91 | 0.77 / 0.78 |
 | FP32 state | 0.42 / 0.75 | 0.57 / 0.47 | 0.73 / 0.27 | 0.63 / 0.35 |
 
+For rain in FP64 our runs gave $p$ = 0.75 to 0.78 over 200 intervals. Linfeng's review runs gave 1.02 explicit and 0.96
+with the implicit correction, over 150 intervals on CPU at commit `99f5e8c1`.
+
 One run gives a scattered $p$ for a random sum. The mean FP64 residual is 2 to 16 standard errors from zero in every box
 and row, always positive. The FP32 means reach 3.1 standard errors at most and have either sign.
 
 ## 7. What the bound does not cover
 
-- **Vertical implicit correction.** Its species transfers enter the register as a prefix sum over the column,
-  whose rounding is not in the terms above. The test still holds an FP64 solve to the same $B$: $R$ stays near 0.03 of it,
-  as in the explicit runs, because the Runge-Kutta combine dominates. The posted transfers, prefix sum included, gave at most
-  $2\times10^{-6}$ of $R$ with 1 s steps and 0.15% with 60 s steps (CPU).
 - **Changes the output does not record:** forcing, saturation adjustment, chemistry, changes made outside snapy.
 - **A vertical implicit solve in FP32** (`implicit-precision: float32`) on an FP64 state. Its round-off is FP32's, far
-  above the FP64 bound, and its size depends on the step. Relative to a row's mass in the box, its worst residual
-  over an interval was $5\times10^{-12}$ to $5\times10^{-11}$ with 1 s steps in our runs (a two-block Cartesian slab, 10 x 12 and
-  40 x 48 cells, three steps per interval, CPU and CUDA). Jiheng's review runs gave $1.7\times10^{-11}$ with 1 s steps and
-  $1.5\times10^{-9}$ with 10 s steps. None of these is an upper limit.
+  above the FP64 bound. Measured residuals over an interval, relative to a row's mass in the box:
+
+  | Run | Step | Residual / mass in the box |
+  |---|---|---|
+  | Ours: two-block Cartesian slab, 10 x 12 and 40 x 48 cells, 3 steps per interval, CPU and CUDA | 1 s | $5\times10^{-12}$ to $5\times10^{-11}$ |
+  | Linfeng's review: 3-D Cartesian, 20 x 12 x 12 cells in 2 x 2 blocks, 3 steps per interval, 10 intervals | 5 s | $1.0\times10^{-12}$ to $3.4\times10^{-11}$ |
+  | Jiheng's review | 1 s | $1.7\times10^{-11}$ |
+  | Jiheng's review | 10 s | $1.5\times10^{-9}$ |
+
+  The range of Linfeng's runs is over the rows, each with its worst interval, so $1.0\times10^{-12}$ is the smallest row
+  maximum and not the smallest single interval. The step alone does not set the size: the 5 s runs are no larger than our
+  1 s runs. The grid and the state may matter, which is untested. These are measured values, not an upper limit.
 - **Two copies of a shared face.** The bound assumes they are equal. The test compares them bit for bit
   first, before the canonical copy replaces the other. One case differs: the periodic x3 wrap of a spherical-polar
   grid, after a limiter repair within reach of it. The ghost cell widths there (`dx3f`, differences of the rounded face
@@ -149,7 +162,11 @@ and row, always positive. The FP32 means reach 3.1 standard errors at most and h
   |---|---|---|
   | Ours, 1 and 2 x 2 blocks, 12 and 48 cells in x2, 24 in x3, CPU and CUDA | $9.3\times10^{-16}$ of the row's largest flux | 104, in one stage |
   | Jiheng's review | $2.4\times10^{-15}$ of the row's largest flux | 79 |
-  | Linfeng's review | about $10^{-16}$ of the largest flux | $1.3\times10^4$, in one stage |
+  | Linfeng's review, setup below | $1.1\times10^{-16}$ of the row's largest flux | $1.3\times10^4$, in one stage |
 
-  The reviews used their own states, whose setups we did not record. With a ring whose cell width is exact in
-  binary (24 cells of 0.25) no value differs.
+  Linfeng's setup: one block with nx1 = 10, nx2 = 12, nx3 = 24, radius $6.00\times10^6$ to $6.02\times10^6$ m, colatitude
+  $0.3\pi$ to $0.7\pi$ and the full circle in x3. Three rk3 steps of a fixed $10^{-3}$ s, FP64 state, no implicit solve,
+  CPU, with a species repair forced in every column. 4 of 120 values differed, in the first stage of the first step. The
+  setup of Jiheng's runs is not recorded here.
+
+  With a ring whose cell width is exact in binary (24 cells of 0.25) no value differs.
