@@ -260,24 +260,17 @@ def boxes_of(blocks):
             yield f"{name} {part}", box
 
 
-def spoil(run, state, nb):
+def spoil(run, state):
     """negative vapor and rain at the boxes' lowest level, in columns whose
-    cells below, outside the box, repay it; the ghosts follow. The entry limiter
-    repairs owned columns, not a neighbour's ghosts, so on one panel the fluxes
-    of two blocks differ on their shared face when a repaired column is in
-    reach: these columns stay three cells off such an interface."""
+    cells below, outside the box, repay it; the ghosts follow. With 2 x 2 blocks
+    some lie against an interface inside a panel: the entry limiter repairs the
+    neighbour's ghost columns too, so both blocks compute one flux there (#474)."""
     for b, v in zip(run.blocks, state):
         u = owned(b, v["hydro_u"])
         n3, n2 = u.shape[1:3]
         k, j = torch.meshgrid(torch.arange(n3), torch.arange(n2), indexing="ij")
         for row in (ICY, ICY + 2):
-            rich = (u[row].amin(-1) > 1e-4).cpu()
-            if nb == 1:
-                rich &= (j + 2 * k) % 3 == 0
-            else:  # 2 x 2 blocks: the interfaces are at x2 = 0 and x3 = 0
-                far = [b.module("coord").buffer(f"x{d}v").cpu()[3:-3].abs() > 3 * np.pi / 24
-                       for d in (3, 2)]
-                rich &= far[0][:, None] & far[1][None, :]
+            rich = (u[row].amin(-1) > 1e-4).cpu() & ((j + 2 * k) % 3 == 0)
             cell = u[row, :, :, 4]
             cell[rich.to(cell.device)] *= -0.5
     run.mesh.exchange_ghost_zones(state)
@@ -336,7 +329,7 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
     dt = 1.
     assert run.mesh.max_time_step(state) > dt
     if bad:
-        spoil(run, state, nb)
+        spoil(run, state)
     run.mesh.make_outputs(state, 0.)
     fp32 = form == "float32"
     files, bound = [run.file(0)], Bound(run, fp32)
@@ -387,11 +380,13 @@ def same(a, b, what):
     print(f"  {what}: bitwise equal")
 
 
-def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False, tracer=False):
+def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False, tracer=False,
+             bad=False):
     """with the 3-D acoustic filter: the state is the plain run's at every stage,
     and the filter's transfers are in the files, so the boxes still close"""
     what = f"{device} {execution} nb{nb} filter" + (f" vic{implicit}" if implicit else "") \
-        + (f" perturbation {form}" if form else "") + (" tracer" if tracer else "")
+        + (f" perturbation {form}" if form else "") + (" tracer" if tracer else "") \
+        + (" bad" if bad else "")
     fp32 = form == "float32"
 
     def deck(on):
@@ -404,6 +399,9 @@ def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False,
 
     run, twin = Run(deck(True), device, redo=redo), Run(deck(False), device, redo=redo)
     state, plain = (sphere_state(r, tracer=tracer) for r in (run, twin))
+    if bad:
+        for r, v in ((run, state), (twin, plain)):
+            spoil(r, v)
     run.mesh.make_outputs(state, 0.)
     bound = Bound(run, fp32, twin)
     for n in range(3):
@@ -424,7 +422,8 @@ def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False,
         run.mesh.make_outputs(state, run.time)
     blocks = run.file(1)
     check_seams(blocks, what)
-    check_boxes(blocks, bound, what, gate=not fp32 and not implicit)
+    check_boxes(blocks, bound, what, ("vapor", "rain") if bad else (),
+                gate=not fp32 and not implicit)
     if execution == "cuda-graph":
         report = run.mesh.execution_report()
         assert report["eager"] == 0 and report["captures"] == 3 * len(run.blocks), report
@@ -518,7 +517,7 @@ def whole_domain(device):
         run = Run(deck, device)
         state = make(run)
         if kind == "cubed-sphere":
-            spoil(run, state, 1)
+            spoil(run, state)
         run.mesh.make_outputs(state, 0.)
         for _ in range(6):
             advance(run, state, 1.)
@@ -690,6 +689,7 @@ def main():
     same(runs[0], acoustic(device, execution=modes[0], redo=True),
          f"{device} filter: a retried and a plain run")
     acoustic(device, nb=2, execution=modes[0])
+    acoustic(device, nb=2, execution=modes[0], bad=True)
     acoustic(device, nb=2, execution=modes[0], form="float64")
     acoustic(device, tracer=True)
     acoustic(device, execution=modes[0], implicit=9)  # reported
