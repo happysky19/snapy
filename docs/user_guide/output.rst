@@ -129,6 +129,103 @@ horizontal face grids (``x2`` and ``x3`` face axes) until a per-panel face axis
 is designed. ``precision: float64`` writes every variable, the coordinates
 included, as float64; the default is float32; ``time`` is always float64.
 
+Accumulated Face Fluxes
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``type: face_flux`` accumulates what the solver carried through every cell face,
+for the mass and each species, so that the budget of any set of cells can be
+closed from the files alone:
+
+.. code-block:: yaml
+
+    outputs:
+      - type: face_flux
+        dt: 3600.
+
+It takes ``type``, ``dt`` and ``combine: false`` and refuses every other key.
+Each block writes one NetCDF file per interval,
+``<basename>.block<rank>.<fileid>.<n>.nc``, never combined, with every field in
+float64. ``<row>`` is ``rho`` or a species, named as the other NetCDF outputs
+name it.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Variable
+     - Dimensions
+     - Units
+     - Content
+   * - ``xfer1_<row>``, ``xfer2_<row>``, ``xfer3_<row>``
+     - ``(x3, x2, x1f)``, ``(x3, x2f, x1)``, ``(x3f, x2, x1)``
+     - kg m\ :sup:`-2`
+     - transport through the faces in the interval, per unit area, positive
+       toward +x of the block
+   * - ``sed1_<row>``
+     - ``(x3, x2, x1f)``
+     - kg m\ :sup:`-2`
+     - the settling part of ``xfer1_<row>``, already contained in it; only with
+       sedimentation
+   * - ``eoscorr_<row>``
+     - ``(x3, x2, x1)``
+     - kg m\ :sup:`-3`
+     - what the EOS limiter added to the cell
+   * - ``u_start_<row>``, ``u_end_<row>``
+     - ``(x3, x2, x1)``
+     - kg m\ :sup:`-3`
+     - the density at the two ends of the interval
+   * - ``area1``, ``area2``, ``area3``, ``vol``
+     - as ``xfer1`` to ``xfer3``; cells
+     - m\ :sup:`2`, m\ :sup:`3`
+     - the solver's face areas and cell volumes
+   * - ``owner2``, ``owner3``
+     - ``(x2f)``, ``(x3f)``
+     -
+     - 1 where this block holds the canonical copy of the faces, 0 where the
+       block across does
+   * - ``peer_rank``, ``peer_panel``, ``peer_side``, ``reversed``,
+       ``opposite``, ``sign``
+     - ``(side)``
+     -
+     - the block across each side, in the order x2 lower, x2 upper, x3 lower,
+       x3 upper
+
+With species rows, ``rho`` is the conserved density row: the dry air. The total
+mass is ``rho`` plus the species. For a set of cells,
+
+.. code-block:: text
+
+    sum vol (u_end - u_start) = - sum outward area xfer + sum vol eoscorr
+
+over its cells and its boundary faces, with ``outward`` +1 on a cell's upper
+face and -1 on its lower one. ``sed1`` does not enter. The residual is
+round-off; ``docs/derivations/face-flux-budget.md`` bounds it.
+
+**Shared faces.** Two blocks that share a face both store it. Take it once, from
+the block whose ``owner`` is 1. Across side ``s`` the value here is ``sign[s]``
+times the value on side ``peer_side[s]`` of block ``peer_rank[s]``, with the
+index along the edge reversed when ``reversed[s]`` is 1. On the cubed sphere an
+x3 face can meet an x2 face. ``tests/face_flux_oracle.py`` is a complete reader
+that does this without snapy.
+
+**Interval.** The attributes ``interval_start``, ``interval_end``,
+``accepted_dt_sum`` and ``accepted_steps`` describe it. It begins at the first
+``make_outputs`` call and at each write, like the ``prim_stat`` and
+``scalar_stat`` means of an output with the same ``dt``. As for the means, a
+partial last interval is not written, and a restart begins a new interval at its
+first ``make_outputs`` call. The means weight each sample by the time since the
+previous ``make_outputs`` call, so they weight every accepted step only when the
+run loop calls ``make_outputs`` after each one. The fluxes include every
+accepted step either way.
+
+**Not recorded:** forcing, the saturation adjustment, chemistry (with the
+limiter call inside it), passive scalars, and changes made to the state outside
+snapy. With those active the budget is off by what they did.
+
+**Refused at setup:** embedded boundaries (at the first ``make_outputs``),
+``dynamics.acoustic-filter`` (it moves mass and species outside the face
+fluxes), integrators other than ``rk1``, ``rk2``, ``rk3`` and ``rk3s4``, and a
+device without float64.
+
 Device-resident fields. The sink takes the fields where the model holds them:
 on a CUDA run with an ADIOS2 built with CUDA every field is Put from device
 memory (no host copy); with an ADIOS2 built without CUDA the sink copies the
