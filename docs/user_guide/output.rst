@@ -262,7 +262,11 @@ mass is ``rho`` plus the species. For a set of cells,
 over its cells and its boundary faces, with ``outward`` +1 on a cell's upper
 face and -1 on its lower one. The residual is round-off;
 ``docs/derivations/face-flux-budget.md`` bounds it, for one output interval,
-for an FP64 and for an FP32 state. With ``implicit-precision: float32`` on an
+for an FP64 and for an FP32 state. Exception: where a species has almost left
+the box but remains lower in the column, the rounding of the implicit
+correction's prefix sum can dominate the residual and exceed this bound (14.6
+times for settled rain with 60 s steps). This is round-off, not a missing
+transfer. With ``implicit-precision: float32`` on an
 FP64 state it is the round-off of that FP32 solve. Measured, relative to the
 mass in the box: 5e-12 to 5e-11 with 1 s steps in our tests, and in review runs
 1.7e-11 with 1 s steps, 1.0e-12 to 3.4e-11 with 5 s steps and 1.5e-9 with 10 s
@@ -284,8 +288,18 @@ the rest. The terms, each only where its process is on:
   ``sed1_rho`` is zero.
 
 **Precision.** The attributes ``precision`` and ``implicit_precision`` name the
-precision of the state, of the step fields and of the vertical implicit solve
-(``none``, ``float64`` or ``float32``). With an FP32 state
+precision of the state, of the step fields and of the vertical implicit solve.
+``implicit_precision`` is one of
+
+* ``none``: no vertical implicit correction;
+* ``float64``: every column is solved in FP64;
+* ``float32, failed columns float64``: every column is solved in FP32, and a
+  column whose FP32 solve fails (a singular matrix, or an input or a result that
+  is not finite) is solved again in FP64. This is the default for an FP32 solve;
+* ``float32``: every column is solved in FP32 and none again, with
+  ``implicit-fallback-fp64: false``.
+
+With an FP32 state
 (``dynamics.perturbation`` and ``precision: float32``) the stages of a step are
 summed in FP32, and only the sum over the steps is FP64.
 

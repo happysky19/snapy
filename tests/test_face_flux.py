@@ -17,6 +17,7 @@ over UCX, and over UCX on two GPUs (skipped, before a process starts, with fewer
   python test_face_flux.py --two-processes [--device cpu|cuda] [--backend gloo|ucx]
 """
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import time
 
+import netCDF4
 import numpy as np
 import torch
 import yaml
@@ -40,6 +42,9 @@ WEIGHTS = {  # (w0, w1, w2) per stage, as pyharp's
     "rk3s4": [(.5, .5, .5), (0., 1., .5), (2 / 3, 1 / 3, 1 / 6), (0., 1., .5)],
 }
 ICY = 5
+# src/hydro/acoustic_filter.h:93: a species whose mass fraction is below it does
+# not limit the acoustic filter's other transfers (#464)
+TRACE = 2.**-52
 
 
 def load(name):
@@ -109,8 +114,8 @@ class Run:
         return oracle.read(os.path.join(self.dir, f"ff.block*.out{fid}.{n:05d}.nc"))
 
 
-def sphere_state(run, species=3, tracer=False):
-    """winds across every seam"""
+def sphere_state(run, species=3, tracer=False, trace=False):
+    """winds across every seam; trace: most of the cloud below TRACE"""
     state = []
     for b in run.blocks:
         c = b.module("coord")
@@ -132,6 +137,8 @@ def sphere_state(run, species=3, tracer=False):
             edge = ((x2.abs() > 0.6) & (x3 > 0)) | ((x3.abs() > 0.6) & (x2 > 0))
             for row in (5, 7):
                 w[row] = torch.where(edge, w[row] * 1.e-9, w[row])
+            if trace:
+                w[6] = torch.where(torch.sin(9 * x2 + 4 * x3) > -0.3, w[6] * 1.e-14, w[6])
         state.append({"hydro_w": w.to(run.device)})
         if tracer:
             state[-1]["scalar_r"] = (1. + 0.5 * torch.sin(4 * x2 + x3))[None].to(run.device)
@@ -399,16 +406,17 @@ def same(a, b, what):
 
 
 def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False, tracer=False,
-             bad=False):
+             bad=False, trace=False, cfl=1.2):
     """with the 3-D acoustic filter: the state is the plain run's at every stage,
     and the filter's transfers are in the files, so the boxes still close"""
     what = f"{device} {execution} nb{nb} filter" + (f" vic{implicit}" if implicit else "") \
         + (f" perturbation {form}" if form else "") + (" tracer" if tracer else "") \
-        + (" bad" if bad else "")
+        + (" bad" if bad else "") + (" trace" if trace else "") \
+        + (f" cfl{cfl}" if cfl != 1.2 else "")
     fp32 = form == "float32"
 
     def deck(on):
-        d = sphere_deck(nb, execution=execution, face_flux=on, dt=3., cfl=1.2,
+        d = sphere_deck(nb, execution=execution, face_flux=on, dt=3., cfl=cfl,
                         implicit=implicit, perturbation=bool(form), precision=form or "float64")
         if tracer:  # the filter then runs after the tracers' transport
             d["scalar"] = {"nvar": 1, "names": ["dye"], "reconstruct": {"type": "weno5"},
@@ -416,7 +424,7 @@ def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False,
         return d
 
     run, twin = Run(deck(True), device, redo=redo), Run(deck(False), device, redo=redo)
-    state, plain = (sphere_state(r, tracer=tracer) for r in (run, twin))
+    state, plain = (sphere_state(r, tracer=tracer, trace=trace) for r in (run, twin))
     if bad:
         for r, v in ((run, state), (twin, plain)):
             spoil(r, v)
@@ -461,6 +469,57 @@ def acoustic(device, nb=1, execution="eager", form=None, implicit=0, redo=False,
     run.close()
     twin.close()
     return [blocks]
+
+
+def reached(device):
+    """the trace run meets what #464 changed in the solver, the implicit runs above
+    CFL 1.2 and in the perturbation form what #450 did; seen without the output"""
+    # the filter's changed branch: a cell below TRACE that the transport, here
+    # alone, takes more from
+    run = Run(sphere_deck(face_flux=False, dt=3.), device)
+    state = sphere_state(run, trace=True)
+    cloud = [[owned(b, v[k])[6].clone() for k in ("hydro_w", "hydro_u")]
+             for b, v in zip(run.blocks, state)]
+    run.mesh.forward(state, 1., 0)
+    hits = sum(int(((y > 0) & (y < TRACE) & (owned(b, v["hydro_u"])[6] < u)).sum())
+               for b, v, (y, u) in zip(run.blocks, state, cloud))
+    cells = sum(y.numel() for y, _ in cloud)
+    run.close()
+    assert hits > 0, "no decreasing cloud below the threshold"
+    # above CFL 1.2 the filter's run with the implicit correction caps the
+    # horizontal stress: the momentum through x2 and x3 faces, and no mass
+    faces = []
+    for cfl in (1.2, 1.8):
+        run = Run(sphere_deck(face_flux=False, dt=3., implicit=9, cfl=cfl), device)
+        run.mesh.forward(sphere_state(run), 1., 0)
+        faces.append([owned(b, b.buffer(f"hydro.F{d}"), d).clone()
+                      for b in run.blocks for d in (2, 3)])
+        run.close()
+    assert all(torch.equal(mass_rows(a), mass_rows(b)) for a, b in zip(*faces))
+    cap = max(((a - b)[1:4].abs().max() / a[1:4].abs().max()).item() for a, b in zip(*faces))
+    assert cap > 0, "the horizontal stress is not capped"
+    # in the perturbation form the implicit solve mirrors the state at a
+    # reflecting wall. It knows the wall by its function, so it does not behind
+    # another callback; the solve's other inputs are the same
+    run = Run(sphere_deck(face_flux=False, dt=3., implicit=9, perturbation=True), device)
+    state = sphere_state(run)
+    run.mesh.forward(state, 1., 0)
+    b, w = run.blocks[0], state[0]["hydro_w"]
+    solve = b.module("hydro.icorr")
+    du, moved = solve.buffer("du0").clone(), []
+    for wall in (True, True, False):
+        if not wall:
+            for side, f in zip((-1, 1), b.options.bfuncs()):
+                b.options.set_bfunc(0, 0, side, lambda *a, f=f: f(*a))
+        solve.forward(du.clone(), w.clone(), torch.full_like(w[0], 1.4), 1.)
+        moved.append(solve.buffer("mass_corr").clone())
+    run.close()
+    assert torch.equal(moved[0], moved[1])
+    mirror = ((moved[0] - moved[2]).abs().max() / moved[0].abs().max()).item()
+    assert mirror > 0, "the walls are not mirrored"
+    print(f"  {device}: {hits} of {cells} cells lose a cloud below {TRACE:.1e} of the mass")
+    print(f"  {device}: the stress cap changes the horizontal momentum fluxes by {cap:.1e} and no "
+          f"mass flux, the mirrored walls the implicit mass transfer by {mirror:.1e}")
 
 
 def dry_floor(device):
@@ -786,12 +845,24 @@ def launch(case, device, backend, out):
     return dirs, {int(b): p for p, h in enumerate(held) for b in h}
 
 
+def with_attributes(pattern):
+    """oracle.read, and each variable's own attributes with their types"""
+    blocks = oracle.read(pattern)
+    for path in glob.glob(pattern):
+        with netCDF4.Dataset(path) as nc:
+            for n, v in nc.variables.items():
+                for key in v.ncattrs():
+                    a = np.asarray(v.getncattr(key))
+                    blocks[int(nc.rank)][f"@{n}:{key}"] = (a.dtype.str, a.tolist())
+    return blocks
+
+
 def differences(one, two, shared):
     """every variable and attribute of every block that is not the same bits"""
     out = []
     assert one.keys() == two.keys()
     for r in one:
-        assert one[r].keys() == two[r].keys(), r
+        assert one[r].keys() == two[r].keys(), (r, one[r].keys() ^ two[r].keys())
         for name, v in one[r].items():
             w = two[r][name]
             if not isinstance(v, np.ndarray):
@@ -858,9 +929,9 @@ def two_processes(device, backend):
         run, _, bound = split_run(case, device, one, 6 if case == "sphere" else 2,
                                   Bound if case == "sphere" else None)
         dirs, process = launch(case, device, backend, out)
-        alone = [run.file(n) for n in (0, 1)]
+        alone = [with_attributes(os.path.join(one, f"ff.block*.out0.{n:05d}.nc")) for n in (0, 1)]
         attempt = os.path.basename(dirs[0])[:-1]
-        split = [oracle.read(os.path.join(out, attempt + "[01]", f"ff.block*.out0.{n:05d}.nc"))
+        split = [with_attributes(os.path.join(out, attempt + "[01]", f"ff.block*.out0.{n:05d}.nc"))
                  for n in (0, 1)]
         last = split[1]
         assert process.keys() == last.keys() and set(process.values()) == {0, 1}, process
@@ -871,6 +942,7 @@ def two_processes(device, backend):
         off = [d for a, b in zip(alone, split) for d in differences(a, b, cross)]
         assert not off, (what, len(off), "variables differ", *off[:20])
         names = [n for n, v in last[0].items() if isinstance(v, np.ndarray)]
+        texts = sum(n.startswith("@") and ":" in n for n in last[0])
         moved = repaired = 0
         for r, sides in cross.items():
             for s in sides:
@@ -890,7 +962,8 @@ def two_processes(device, backend):
             check_boxes(last, bound, what, ("vapor", "rain"))
         run.close()
         shutil.rmtree(out)
-        print(f"  {what}: {len(names)} variables of {len(last)} blocks in 2 files bitwise equal; "
+        print(f"  {what}: {len(names)} variables with {texts} attributes of {len(last)} blocks "
+              f"in 2 files bitwise equal; "
               f"{sum(map(len, cross.values())) // 2} block sides shared by the processes, {moved} "
               f"nonzero values in their two copies, {repaired} repaired columns beside them; "
               f"{faces} distinct x2 and x3 faces per level, {shared} shared ones counted once")
@@ -938,6 +1011,8 @@ def main():
     # the perturbation form (#439): an FP64 state is held to the bound; an FP32
     # state is reported beside its own
     closure(device, nb=2, execution=modes[0], form="float64")
+    # with the implicit correction, whose walls #450 changed in this form
+    closure(device, execution=modes[0], implicit=9, form="float64", steps=3)
     runs = [closure(device, execution=m, form="float32", bad=True)[0] for m in modes]
     same(runs[0], runs[-1], f"{device} FP32 state: {modes[0]} and {modes[-1]}")
     closure(device, nb=2, execution=modes[0], form="float32")
@@ -951,7 +1026,10 @@ def main():
     acoustic(device, nb=2, execution=modes[0], bad=True)
     acoustic(device, nb=2, execution=modes[0], form="float64")
     acoustic(device, tracer=True)
+    acoustic(device, execution=modes[0], trace=True)  # the case #464 changed
     acoustic(device, execution=modes[0], implicit=9)
+    acoustic(device, execution=modes[0], implicit=9, cfl=1.8)  # #450 caps a stress
+    reached(device)
     runs = [acoustic(device, execution=m, form="float32") for m in modes]  # reported
     same(runs[0], runs[-1], f"{device} filter, FP32 state: {modes[0]} and {modes[-1]}")
     dry_floor(device)

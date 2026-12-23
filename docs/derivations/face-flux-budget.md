@@ -78,9 +78,11 @@ $D_c=|C_c|$.
 
 **Vertical implicit correction in FP64.** The test holds a run with an FP64 implicit solve to the same $B$. The
 species transfers of the correction enter the register as a prefix sum over the column, whose rounding the terms above
-do not count. It is small: the posted transfers, prefix sum included, gave at most $2\times10^{-6}$ of $R$ with 1 s
-steps and 0.15% with 60 s steps (CPU). $R$ stays near 0.03 of $B$, as in the explicit runs, because the Runge-Kutta
-combine dominates.
+do not count. It is small where the species is present in the box: the posted transfers, prefix sum included, gave at
+most $2\times10^{-6}$ of $R$ with 1 s steps and 0.15% with 60 s steps (CPU). $R$ then stays near 0.03 of $B$, as in the
+explicit runs, because the Runge-Kutta combine dominates. Exception: where a species has almost left the box but
+remains lower in the column, the rounding of the implicit correction's prefix sum can dominate the residual and exceed
+this bound (14.6 times for settled rain with 60 s steps). This is round-off, not a missing transfer.
 
 ## 5. Acoustic filter, 3-D grids
 
