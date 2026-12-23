@@ -260,6 +260,8 @@ setup_test(test_budget)
 add_test(NAME test_budget_cuda.${buildl} COMMAND test_budget.${buildl})
 set_tests_properties(test_budget_cuda.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_CUDA=1" SKIP_REGULAR_EXPRESSION "no CUDA")
+# the face_flux output's register part and limiter ledger
+setup_test(test_face_flux_ledger)
 setup_test(test_user_output)
 # lane 1: one stream per output entry per process, and the key rules
 setup_test(test_output_stream)
@@ -690,6 +692,11 @@ snapy_add_python_test(test_graph_stretched_x1 TIMEOUT 900 LABELS "python;hydro")
 # the panel-seam rotation operands are built once per grid and rebuilt on a change
 snapy_add_python_test(test_seam_rotation_cache TIMEOUT 300 LABELS "python;hydro;cubed-sphere")
 snapy_add_python_test(test_mesh_capture_moist TIMEOUT 900 LABELS "python;hydro;eos")
+# the face_flux files close the budget of partial-block boxes across panel seams
+snapy_add_python_test(test_face_flux TIMEOUT 900
+                      LABELS "python;hydro;cubed-sphere;output" ARGS --device cpu)
+snapy_add_python_test(test_face_flux_cuda SCRIPT test_face_flux.py TIMEOUT 1200
+                      LABELS "python;hydro;cubed-sphere;output" ARGS --device cuda)
 snapy_add_python_test(test_graph_builtin_forcing TIMEOUT 900 LABELS "python;hydro;forcing")
 snapy_add_python_test(test_graph_radial_dt TIMEOUT 300 LABELS "python;hydro;forcing")
 # the shipped dry Straka (ideal-gas, lmars; 1 and 2 blocks; no forcing) captures
@@ -734,6 +741,7 @@ set_tests_properties(
   test_stage_executor_capture_python test_execution_capability_python
   test_graph_pool_recapture_python test_graph_user_forcing_python
   test_cubed_sphere_capture_python test_mesh_capture_moist_python
+  test_face_flux_cuda_python
   test_graph_builtin_forcing_python test_graph_radial_dt_python test_graph_capture_lifts_python test_graph_outflow_refused_python
   test_graph_eos_limiter_dry_python
   test_sk3_capture_moist_python test_graph_implicit_dt_python

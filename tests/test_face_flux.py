@@ -1,0 +1,585 @@
+"""The face_flux output: its files close the budget of any box of cells.
+
+Six cubed-sphere panels in one process, ideal-moist with a vapor, a cloud and a
+settling rain, no reactions, the EOS limiter on. face_flux_oracle.py reads the
+files alone (no snapy) and forms the residual R of boxes of partial blocks away
+from the x1 walls, across the reversed 1B-5R seam (an x3 face against an x2
+face) and the 2B-5B seam (opposite normals), with one and 2 x 2 blocks per
+panel. R is compared with the bound of docs/derivations/face-flux-budget.md,
+B = B_state + B_register + B_sum, formed here stage by stage from the state and
+the register's stage totals.
+
+  python test_face_flux.py [--device cpu|cuda]
+"""
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+
+import numpy as np
+import torch
+import yaml
+
+import face_flux_oracle as oracle
+from cuda_build import build_has_cuda, skip
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WEIGHTS = {  # (w0, w1, w2) per stage, as pyharp's
+    "rk1": [(0., 1., 1.)],
+    "rk2": [(0., 1., 1.), (.5, .5, .5)],
+    "rk3": [(0., 1., 1.), (.75, .25, .25), (1 / 3, 2 / 3, 2 / 3)],
+    "rk3s4": [(.5, .5, .5), (0., 1., .5), (2 / 3, 1 / 3, 1 / 6), (0., 1., .5)],
+}
+ICY = 5
+
+
+def load(name):
+    with open(os.path.join(HERE, name)) as f:
+        return yaml.safe_load(f)
+
+
+def sphere_deck(nb=1, scheme="rk3", precision="float64", execution="eager",
+                face_flux=True, budget=False, dt=1.0, sed=True, implicit=0, limiter=True):
+    d = load("test_cubed_sphere_cell_volume.yaml")
+    card = load("test_fix_vapor_volume.yaml")
+    d["species"] = card["species"]
+    # the kinetics name the clouds and are never run (no set_chemistry); without
+    # the nucleation there is no saturation adjustment
+    d["reactions"] = [r for r in card["reactions"] if r["type"] != "nucleation"]
+    d["geometry"]["bounds"].update({"x1min": 6.0e6, "x1max": 6.02e6})
+    d["geometry"]["cells"].update({"nx1": 10, "nx2": 12, "nx3": 12})
+    d["distribute"].update({"nb2": nb, "nb3": nb, "blocks_per_process": 6 * nb * nb})
+    d["dynamics"]["equation-of-state"].update({"type": "ideal-moist", "limiter": limiter})
+    d["dynamics"]["precision"] = precision
+    if sed:
+        d["sedimentation"] = {"radius": {}, "density": {}, "const-vsed": {"rain": -20.0}}
+    d["integration"].update({"type": scheme, "implicit-scheme": implicit,
+                             "execution": execution,
+                             "execution-strict": execution == "cuda-graph"})
+    d["outputs"] = [{"type": "face_flux", "dt": dt}] if face_flux else []
+    if budget:
+        d["outputs"].append({"type": "budget", "dt": dt})
+    return d
+
+
+class Run:
+    def __init__(self, deck, device, redo=False, out_dir=None):
+        from snapy import Mesh, MeshOptions
+
+        os.environ["DEVICE"] = device
+        os.environ["DEVICE_ID"] = "0"
+        self.dir = out_dir or tempfile.mkdtemp(prefix="face_flux_", dir=os.getcwd())
+        path = os.path.join(self.dir, "deck.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump(deck, f)
+        op = MeshOptions.from_yaml(path)
+        op.blocks_per_process(deck["distribute"]["blocks_per_process"])
+        op.block().redo(redo)
+        op.block().output_dir(self.dir)
+        op.block().basename("ff")
+        self.weights = WEIGHTS[deck["integration"]["type"]]
+        self.mesh = Mesh(op)
+        self.blocks = list(self.mesh.blocks)
+        self.device = torch.device(device)
+        for b in self.blocks:
+            b.to(self.device)
+        self.time = 0.
+
+    def close(self):
+        shutil.rmtree(self.dir)
+
+    def file(self, n, fid=0):
+        return oracle.read(os.path.join(self.dir, f"ff.block*.out{fid}.{n:05d}.nc"))
+
+
+def sphere_state(run, species=3):
+    """winds across every seam"""
+    state = []
+    for b in run.blocks:
+        c = b.module("coord")
+        x3, x2, x1 = torch.meshgrid(*(c.buffer(f"x{d}v").double().cpu() for d in (3, 2, 1)),
+                                    indexing="ij")
+        s = (x1 - 6.0e6) / 2.0e4
+        w = torch.zeros((ICY + species,) + tuple(x1.shape), dtype=torch.float64)
+        w[0] = 1.16 * torch.exp(-(x1 - 6.0e6) * 1.16 * 10. / 1.0e5) \
+            * (1. + 0.01 * torch.sin(3 * x2) * torch.cos(x3))
+        w[4] = w[0] / 1.16 * 1.0e5
+        w[1] = 0.5 * torch.sin(np.pi * s) * torch.cos(2 * x2)
+        w[2] = 30. * torch.cos(x3)
+        w[3] = 20. * torch.cos(2 * x2)
+        if species:
+            w[5] = 0.01 * (1. + 0.5 * s)
+            w[6] = 0.002 * (1. + torch.sin(5 * x2 + 3 * x3))
+            w[7] = 0.004 * (1. + 0.3 * torch.cos(4 * x3) * torch.cos(3 * x2))
+            # nearly empty patches: the positivity limiter cuts faces of the seams
+            edge = ((x2.abs() > 0.6) & (x3 > 0)) | ((x3.abs() > 0.6) & (x2 > 0))
+            for row in (5, 7):
+                w[row] = torch.where(edge, w[row] * 1.e-9, w[row])
+        state.append({"hydro_w": w.to(run.device)})
+    out = run.mesh.initialize(state)
+    return out[0] if isinstance(out, tuple) else out
+
+
+def owned(b, t, face=0):
+    """a [..., nc3, nc2, nc1] tensor on the owned cells, or their x<face> faces"""
+    c = b.options.coord()
+    g, index = c.nghost(), [Ellipsis]
+    for d in (3, 2, 1):  # an area holds one face more than the cells
+        index.append(slice(g, g + getattr(c, f"nx{d}")() + (face == d)))
+    return t[tuple(index)]
+
+
+def mass_rows(t):
+    return torch.cat([t[:1], t[ICY:]]).double()
+
+
+class Bound:
+    """docs/derivations/face-flux-budget.md: what rounding can leave in R, per
+    cell and per face, summed stage by stage beside the run"""
+
+    def __init__(self, run, eps_state=2.**-53, eps_flux=2.**-53, delta_form=False):
+        self.run, self.eps_state, self.eps_flux = run, eps_state, eps_flux
+        self.delta_form = delta_form
+        w1 = [w[1] for w in run.weights]
+        self.later = [float(np.prod(w1[s + 1:])) for s in range(len(w1))]
+        self.cell, self.limit, self.gross = [], [], []
+        self.area, self.vol = [], []
+        for b in run.blocks:
+            c = b.module("coord")
+            self.vol.append(owned(b, c.cell_volume()).double())
+            self.area.append([owned(b, getattr(c, f"face_area{d}")(), d).double()
+                              for d in (1, 2, 3)])
+        self.steps = 0
+        self.u0 = self.us = None
+
+    def __call__(self, when, s, dt, state):
+        u = [mass_rows(owned(b, v["hydro_u"])).abs()
+             for b, v in zip(self.run.blocks, state)]
+        if when == "before":
+            self.us = u
+            if s == 0:
+                self.u0 = u
+                self.steps += 1
+            return
+        w0, w1, w2 = self.run.weights[s]
+        for i, b in enumerate(self.run.blocks):
+            if len(self.cell) <= i:
+                self.cell.append(torch.zeros_like(u[i]))
+                self.limit.append(torch.zeros_like(u[i]))
+                self.gross.append(None)
+            p = torch.zeros_like(u[i])
+            T = [mass_rows(owned(b, b.buffer(f"hydro.F{d}"), d)).abs() for d in (1, 2, 3)]
+            for d in (1, 2, 3):
+                f, ax = T[d - 1] * self.area[i][d - 1], 4 - d
+                n = f.shape[ax]
+                p += f.narrow(ax, 0, n - 1) + f.narrow(ax, 1, n - 1)
+            c, V = self.later[s], self.vol[i]
+            kept = w0 * self.u0[i] + w1 * self.us[i]
+            k_u, k_du = (5., 14.) if self.delta_form else (3., 9.)
+            size = self.u0[i] + self.us[i] if self.delta_form else kept
+            self.cell[i] += c * (k_u * size * V + k_du * w2 * dt * p)
+            self.limit[i] += c * (2. * self.us[i] * V + kept * V + w2 * dt * p + u[i] * V)
+            G = [c * w2 * dt * t for t in T]
+            self.gross[i] = G if self.gross[i] is None else [
+                a + g for a, g in zip(self.gross[i], G)]
+
+    def of(self, blocks, box, row):
+        """(B_state, B_register, B_sum) of a box"""
+        m = oracle.rows(blocks[0]).index(row)
+        n, N, e64 = len(self.run.weights), self.steps, 2.**-53
+        state = book = summed = 0.
+        for r, b in blocks.items():
+            on, vol = box[r], b["vol"]
+            state += self.eps_state * self.cell[r][m].cpu().numpy()[on].sum()
+            summed += e64 * 3. * (vol * (abs(b[f"u_end_{row}"]) + abs(b[f"u_start_{row}"])))[on].sum()
+            fixed = on & (b[f"eoscorr_{row}"] != 0)
+            summed += e64 * (2 * n + 5 + N) * self.limit[r][m].cpu().numpy()[fixed].sum()
+            for d in (1, 2, 3):
+                face = oracle.canonical_faces(blocks, box, r, d) != 0
+                g = (b[f"area{d}"] * self.gross[r][d - 1][m].cpu().numpy())[face].sum()
+                book += self.eps_flux * (2 * n + 3) * g
+                summed += e64 * (N + 2) * g
+        return state, book, summed
+
+
+def advance(run, state, dt, hook=None):
+    """one accepted step (a rejected attempt is repeated); its retries"""
+    for retry in range(10):
+        for s in range(len(run.weights)):
+            if hook:
+                hook("before", s, dt, state)
+            run.mesh.forward(state, dt, s)
+            if hook:
+                hook("after", s, dt, state)
+        err = run.mesh.check_redo(state)
+        assert err >= 0, "the retries ran out"
+        if err == 0:
+            run.time += dt
+            return retry
+    raise AssertionError("no accepted step")
+
+
+SEAMS = {"1B-5R": (1, 2), "2B-5B": (2, 2)}  # reversed x3-x2; opposite normals
+
+
+def boxes_of(blocks):
+    """partial blocks off the x1 walls, either side of a seam and both"""
+    for name, (panel, side) in SEAMS.items():
+        for part, box in zip(("near", "far", "both"),
+                             oracle.seam_box(blocks, panel, side, 3, (2, 10), (4, 8))):
+            yield f"{name} {part}", box
+
+
+def spoil(run, state, nb):
+    """negative vapor and rain at the boxes' lowest level, in columns whose
+    cells below, outside the box, repay it; the ghosts follow. The entry limiter
+    repairs owned columns, not a neighbour's ghosts, so on one panel the fluxes
+    of two blocks differ on their shared face when a repaired column is in
+    reach: these columns stay three cells off such an interface."""
+    for b, v in zip(run.blocks, state):
+        u = owned(b, v["hydro_u"])
+        n3, n2 = u.shape[1:3]
+        k, j = torch.meshgrid(torch.arange(n3), torch.arange(n2), indexing="ij")
+        for row in (ICY, ICY + 2):
+            rich = (u[row].amin(-1) > 1e-4).cpu()
+            if nb == 1:
+                rich &= (j + 2 * k) % 3 == 0
+            else:  # 2 x 2 blocks: the interfaces are at x2 = 0 and x3 = 0
+                far = [b.module("coord").buffer(f"x{d}v").cpu()[3:-3].abs() > 3 * np.pi / 24
+                       for d in (3, 2)]
+                rich &= far[0][:, None] & far[1][None, :]
+            cell = u[row, :, :, 4]
+            cell[rich.to(cell.device)] *= -0.5
+    run.mesh.exchange_ghost_zones(state)
+
+
+def check_seams(blocks, what):
+    """both stored copies of every shared face agree bit for bit, once mapped"""
+    copies = oracle.seam_copies(blocks)
+    for kind in ("panel", "block"):
+        some = [c for c in copies if c[0] == kind]
+        off = [c for c in some if c[4]]
+        print(f"  {what}: {kind} seams, {sum(c[4] for c in some)} of "
+              f"{sum(c[5] for c in some)} face values differ")
+        assert not off, off[:4]
+        assert not some or all(max(c[7] for c in some if c[3] == row) > 0
+                               for row in oracle.rows(blocks[0]))
+    return copies
+
+
+def check_boxes(blocks, bound, what, corrected=(), gate=True):
+    """|R| <= B for every box and row; the correction is needed where it acts"""
+    worst = 0.
+    for name, box in boxes_of(blocks):
+        for row in oracle.rows(blocks[0]):
+            R, x = oracle.residual(blocks, box, row)
+            own = oracle.local_residual(blocks, box, row)
+            terms = bound.of(blocks, box, row)
+            B = sum(terms)
+            worst = max(worst, abs(R) / B, abs(own) / B)
+            print(f"  {what} {name} {row}: R {R:.2e} (own copies {own:.2e}) kg, "
+                  f"B {terms[0]:.1e} + {terms[1]:.1e} + {terms[2]:.1e}, "
+                  f"|R|/B {abs(R) / B:.4f}, change {x['change']:.2e}, "
+                  f"outflow {x['outflow']:.2e}, eoscorr {x['eoscorr']:.2e}")
+            if gate:
+                assert abs(R) <= B and abs(own) <= B, (what, name, row, R, own, terms)
+                # the budget is not vacuous: the flux is far above the bound
+                assert x["gross"] > 1e6 * B, (what, name, row, x, B)
+            if row in corrected:
+                bare, _ = oracle.residual(blocks, box, row, correction=False)
+                assert abs(bare) > 1e6 * B, (what, name, row, "no correction", bare, B)
+    print(f"  {what}: worst |R|/B {worst:.4f}")
+    return worst
+
+
+def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False,
+            steps=6, implicit=0):
+    """two chained intervals of the six-panel run; returns their files"""
+    what = f"{device} {execution} {scheme} nb{nb}" + (" bad" if bad else "") \
+        + (" redo" if redo else "") + (f" vic{implicit}" if implicit else "")
+    run = Run(sphere_deck(nb, scheme, execution=execution, dt=3., implicit=implicit),
+              device, redo=redo)
+    state = sphere_state(run)
+    dt = 1.
+    assert run.mesh.max_time_step(state) > dt
+    if bad:
+        spoil(run, state, nb)
+    run.mesh.make_outputs(state, 0.)
+    files, bound = [run.file(0)], Bound(run)
+    for n in range(steps):
+        retries = advance(run, state, dt, bound)
+        # the restore repairs the bad state, so the second attempt stands
+        assert retries == (1 if bad and redo and n == 0 else 0), (what, n, retries)
+        run.mesh.make_outputs(state, run.time)
+        if run.time % 3. == 0.:
+            files.append(run.file(len(files)))
+            last = files[-1]
+            check_seams(last, what)
+            for b in last.values():  # the settling part: rain, down, off the walls
+                sed = b["sed1_rain"]
+                assert (sed[..., 1:-1] < 0).any() and (sed <= 0).all()
+                assert (sed[..., [0, -1]] == 0).all() and (b["xfer1_rain"][..., [0, -1]] == 0).all()
+                assert not any(b[f"sed1_{row}"].any() for row in ("rho", "vapor", "cloud"))
+            hit = ("vapor", "rain") if bad and len(files) == 2 else ()
+            check_boxes(last, bound, what, hit)
+            for r, b in last.items():
+                assert b["@accepted_steps"] == 3 and b["@accepted_dt_sum"] == 3 * dt
+                assert b["@interval_end"] == run.time == b["@interval_start"] + 3.
+                for row in oracle.rows(b):
+                    assert (b[f"u_start_{row}"] == files[-2][r][f"u_end_{row}"]).all()
+                    v = (b["vol"] * b[f"eoscorr_{row}"])
+                    whole = oracle.fsum([v])
+                    assert abs(whole - b["@amount"][f"eoscorr_{row}"]) <= \
+                        1e-13 * np.abs(v).sum(), (what, row, whole)
+            bound = Bound(run)
+    report = run.mesh.execution_report() if execution == "cuda-graph" else None
+    if report:  # captured once: neither a retry nor a write recaptures
+        assert report["eager"] == 0 and report["captures"] == len(run.weights) * len(run.blocks), report
+    # the positivity limiter cut fluxes, the settling share's included
+    assert sum(int(b.buffer("hydro.positivity_hits")) for b in run.blocks) > 0
+    final = [owned(b, v["hydro_u"]).cpu() for b, v in zip(run.blocks, state)]
+    run.close()
+    return files, final
+
+
+def same(a, b, what):
+    """two runs' files hold the same bits"""
+    for fa, fb in zip(a, b, strict=True):
+        assert fa.keys() == fb.keys()
+        for r in fa:
+            for name, v in fa[r].items():
+                equal = (v == fb[r][name]).all() if isinstance(v, np.ndarray) else v == fb[r][name]
+                assert equal, (what, "block", r, name)
+    print(f"  {what}: bitwise equal")
+
+
+def dry_floor(device):
+    """a dry state limits its density only at the later stages' entries and
+    after the last combine: the density floor acts there, in the box"""
+    d = sphere_deck(dt=3., sed=False)
+    dry = load("test_cubed_sphere_cell_volume.yaml")
+    d["species"] = dry["species"]
+    del d["reactions"]
+    d["dynamics"]["equation-of-state"].update({"type": "ideal-gas", "density-floor": 1.0})
+    run = Run(d, device)
+    state = sphere_state(run, species=0)
+    run.mesh.make_outputs(state, 0.)
+    bound = Bound(run)
+    for _ in range(3):
+        advance(run, state, 1., bound)
+        run.mesh.make_outputs(state, run.time)
+    blocks = run.file(1)
+    assert oracle.rows(blocks[0]) == ["rho"] and "sed1_rho" not in blocks[0]
+    check_seams(blocks, f"{device} dry floor")
+    check_boxes(blocks, bound, f"{device} dry floor", ("rho",))
+    run.close()
+
+
+def retry_leaves_nothing(device, execution="eager"):
+    """a rejected attempt with a far too long dt changes no bit of the files"""
+    out = []
+    for rejected in (False, True):
+        run = Run(sphere_deck(execution=execution, dt=3.), device, redo=True)
+        state = sphere_state(run)
+        run.mesh.make_outputs(state, 0.)
+        for n in range(3):
+            if rejected and n == 1:
+                for s in range(3):
+                    run.mesh.forward(state, 300., s)
+                assert run.mesh.check_redo(state) == 1, "the long step was accepted"
+            assert advance(run, state, 1.) == 0
+            run.mesh.make_outputs(state, run.time)
+        out.append([run.file(1)])
+        run.close()
+    same(*out, f"{device} {execution}: a retried and a plain run")
+
+
+def key_off_state(device, execution="eager"):
+    """the output changes no bit of the state"""
+    final = []
+    for on in (True, False):
+        run = Run(sphere_deck(nb=2, execution=execution, face_flux=on, dt=3.), device)
+        state = sphere_state(run)
+        run.mesh.make_outputs(state, 0.)
+        for _ in range(4):
+            advance(run, state, 1.)
+            run.mesh.make_outputs(state, run.time)
+        files = os.listdir(run.dir)
+        assert bool([f for f in files if f.endswith(".nc")]) == on, files
+        final.append([v["hydro_u"].cpu().clone() for v in state])
+        run.close()
+    assert all(torch.equal(a, b) for a, b in zip(*final))
+    print(f"  {device} {execution}: the state with and without the output is bitwise equal")
+
+
+def whole_domain(device):
+    """the boundary transfer and the domain's change are the budget output's: on
+    the closed sphere with limiter hits, and on a slab open along x2"""
+    import netCDF4
+
+    for deck, make in ((sphere_deck(dt=3., budget=True), sphere_state),
+                       (slab_deck(), slab_state)):
+        kind = deck["distribute"]["layout"]
+        run = Run(deck, device)
+        state = make(run)
+        if kind == "cubed-sphere":
+            spoil(run, state, 1)
+        run.mesh.make_outputs(state, 0.)
+        for _ in range(6):
+            advance(run, state, 1.)
+            run.mesh.make_outputs(state, run.time)
+        with netCDF4.Dataset(os.path.join(run.dir, "ff.budget.nc")) as nc:
+            nc.set_auto_mask(False)
+            times, theirs = nc["time"][:], nc["boundary"][:]
+            change, names = nc["change"][:], [
+                b"".join(n).rstrip(b"\0").decode() for n in nc["row_name"][:]]
+        for n in (1, 2):
+            blocks = run.file(n)
+            at = list(times).index(blocks[0]["@interval_end"])
+            everywhere = {r: np.ones(b["vol"].shape, bool) for r, b in blocks.items()}
+            for m, row in enumerate(oracle.rows(blocks[0])):
+                k = names.index("mass" if m == 0 else f"species/{m}")
+                terms = oracle.face_terms(blocks, everywhere, row)
+                ours, faces = oracle.fsum(terms), sum(t.size for t in terms)
+                gross = oracle.fsum([abs(t) for t in terms])
+                # the budget also counts both copies of the panel edges' faces
+                # ("custom" boundaries), which cancel to round-off
+                edges = [abs(oracle.plane(b[f"area{2 + s // 2}"] * b[f"xfer{2 + s // 2}_{row}"], s))
+                         for b in blocks.values() for s in range(4)
+                         if b["@panel"] >= 0 and b["peer_panel"][s] != b["@panel"]]
+                # the same products in another order: a rounding per addition
+                tol = (faces + sum(e.size for e in edges) + 2 * 3 + 4) * 2.**-53 * (
+                    gross + oracle.fsum(edges))
+                R, x = oracle.residual(blocks, everywhere, row)
+                held = oracle.fsum([b["vol"] * b[f"u_end_{row}"] for b in blocks.values()])
+                cells = sum(b["vol"].size for b in blocks.values())
+                print(f"  {device} {kind} {row}: boundary {ours:.6e}, budget "
+                      f"{theirs[at, k]:.6e}, allowed {tol:.1e}; change {x['change']:.6e}, "
+                      f"budget {change[at, k]:.6e}, eoscorr {x['eoscorr']:.3e}")
+                assert abs(ours - theirs[at, k]) <= tol
+                assert (gross > 0) == (kind == "slab")
+                # the budget sums every cell's total twice, a rounding per cell
+                assert abs(x["change"] - change[at, k]) <= 2 * (cells + 4) * 2.**-53 * held
+        run.close()
+
+
+def slab_deck():
+    d = sphere_deck(dt=3., budget=True, sed=False)
+    d["geometry"].update({
+        "type": "cartesian",
+        "bounds": {"x1min": 0., "x1max": 2.0e4, "x2min": 0., "x2max": 3.0e4,
+                   "x3min": 0., "x3max": 1.},
+        "cells": {"nx1": 10, "nx2": 12, "nx3": 1, "nghost": 3}})
+    d["distribute"] = {"layout": "slab", "nb2": 2, "nb3": 1, "blocks_per_process": 2,
+                       "verbose": False}
+    d["boundary-condition"]["external"] = {
+        "x1-inner": "reflecting", "x1-outer": "reflecting",
+        "x2-inner": "outflow", "x2-outer": "outflow"}
+    del d["forcing"]
+    return d
+
+
+def slab_state(run):
+    state = []
+    for b in run.blocks:
+        w = b.module("hydro").buffer("D").double().cpu().clone().zero_()
+        x2 = b.module("coord").buffer("x2v").double().cpu().view(1, -1, 1)
+        w[0], w[2], w[4] = 1.16, 25., 1.0e5
+        w[ICY] = 0.01 * (1. + 0.5 * torch.sin(x2 / 3.0e3))
+        w[ICY + 1], w[ICY + 2] = 0.001 * (1. + 0.2 * torch.cos(x2 / 2.0e3)), 0.002
+        state.append({"hydro_w": w.to(run.device)})
+    out = run.mesh.initialize(state)
+    return out[0] if isinstance(out, tuple) else out
+
+
+def means(device):
+    """interval_start, interval_end are the prim_stat means' ends: the mean is
+    the run's samples weighted by the time since the previous make_outputs"""
+    import netCDF4
+
+    d = sphere_deck(dt=3.)
+    d["outputs"].append({"type": "netcdf", "dt": 3., "variables": ["prim_stat"],
+                         "combine": False, "precision": "float64"})
+    run = Run(d, device)
+    state = sphere_state(run)
+    run.mesh.make_outputs(state, 0.)
+    samples, n = [], 1
+    for dt in (1., 0.75, 1.25, 0.5, 1.5, 1.):
+        advance(run, state, dt)
+        samples.append((run.time, dt, [owned(b, v["hydro_w"])[0].cpu().numpy().copy()
+                                       for b, v in zip(run.blocks, state)]))
+        run.mesh.make_outputs(state, run.time)
+        if run.time % 3. == 0.:
+            for r, b in run.file(n).items():
+                inside = [(w, f[r]) for t, w, f in samples
+                          if b["@interval_start"] < t <= b["@interval_end"]]
+                assert sum(w for w, _ in inside) == b["@accepted_dt_sum"]
+                assert len(inside) == b["@accepted_steps"] == 3
+                mean = sum(w * f for w, f in inside) / b["@accepted_dt_sum"]
+                path = os.path.join(run.dir, f"ff.block{r}.out1.{n:05d}.nc")
+                with netCDF4.Dataset(path) as nc:
+                    nc.set_auto_mask(False)
+                    stored = nc["rho_mean"][0].transpose(1, 2, 0)
+                assert np.abs(stored - mean).max() < 1e-14 * mean.max()
+            n += 1
+    assert n == 3
+    run.close()
+    print(f"  {device}: two intervals are the means' intervals")
+
+
+def refusals():
+    """what the accounting does not cover stops the setup, by name"""
+    def refused(why, change):
+        d = sphere_deck()
+        change(d)
+        try:
+            Run(d, "cpu")
+        except (RuntimeError, ValueError) as e:
+            assert why in str(e), (why, str(e)[:400])
+            return
+        raise AssertionError(f"not refused: {why}")
+
+    refused("'variables'", lambda d: d["outputs"][0].update(variables=["prim"]))
+    refused("does not implement 'precision'",
+            lambda d: d["outputs"][0].update(precision="float32"))
+    refused("does not combine", lambda d: d["outputs"][0].update(combine=True))
+    refused("acoustic-filter", lambda d: d["dynamics"].update({"acoustic-filter": True}))
+    for path in os.listdir("."):
+        if path.startswith("face_flux_"):
+            shutil.rmtree(path)
+    print("  the uncovered configurations are refused")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    device = p.parse_args().device
+    if device == "cuda" and not build_has_cuda():
+        skip("CUDA unavailable")
+    where = tempfile.mkdtemp(prefix=f"face_flux_{device}_", dir=os.getcwd())
+    os.chdir(where)
+    modes = ("eager",) if device == "cpu" else ("cuda-graph", "eager")
+    for redo in (False, True):  # the limiter's stage sites, then the restore
+        runs = [closure(device, execution=m, bad=True, redo=redo)[0]
+                for m in modes + modes[:1]]
+        for other in runs[1:]:
+            same(runs[0], other, f"{device} redo {redo}: repeated and eager runs")
+        closure(device, nb=2, execution=modes[0], bad=True, redo=redo)
+    for scheme in ("rk1", "rk2", "rk3s4"):
+        closure(device, scheme=scheme, bad=True)
+    closure(device, execution=modes[0], implicit=9)
+    dry_floor(device)
+    whole_domain(device)
+    retry_leaves_nothing(device, modes[0])
+    key_off_state(device, modes[0])
+    if device == "cpu":
+        means(device)
+        refusals()
+    os.chdir("..")
+    shutil.rmtree(where)
+    print("PASSED")
+
+
+if __name__ == "__main__":
+    main()
