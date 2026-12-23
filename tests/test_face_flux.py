@@ -40,7 +40,8 @@ def load(name):
 
 
 def sphere_deck(nb=1, scheme="rk3", precision="float64", execution="eager",
-                face_flux=True, budget=False, dt=1.0, sed=True, implicit=0, limiter=True):
+                face_flux=True, budget=False, dt=1.0, sed=True, implicit=0,
+                perturbation=False):
     d = load("test_cubed_sphere_cell_volume.yaml")
     card = load("test_fix_vapor_volume.yaml")
     d["species"] = card["species"]
@@ -50,8 +51,11 @@ def sphere_deck(nb=1, scheme="rk3", precision="float64", execution="eager",
     d["geometry"]["bounds"].update({"x1min": 6.0e6, "x1max": 6.02e6})
     d["geometry"]["cells"].update({"nx1": 10, "nx2": 12, "nx3": 12})
     d["distribute"].update({"nb2": nb, "nb3": nb, "blocks_per_process": 6 * nb * nb})
-    d["dynamics"]["equation-of-state"].update({"type": "ideal-moist", "limiter": limiter})
+    d["dynamics"]["equation-of-state"].update({"type": "ideal-moist", "limiter": True})
     d["dynamics"]["precision"] = precision
+    if perturbation:
+        d["dynamics"].update({"perturbation": True, "reference-column": {
+            "pressure": 1.0e5, "height": [6.0e6, 6.02e6], "temperature": [300., 300.]}})
     if sed:
         d["sedimentation"] = {"radius": {}, "density": {}, "const-vsed": {"rain": -20.0}}
     d["integration"].update({"type": scheme, "implicit-scheme": implicit,
@@ -135,16 +139,14 @@ def mass_rows(t):
 
 
 class Bound:
-    """docs/derivations/face-flux-budget.md: what rounding can leave in R, per
-    cell and per face, summed stage by stage beside the run"""
+    """the worst case of docs/derivations/face-flux-budget.md, per cell and per
+    face, summed stage by stage beside the run"""
 
-    def __init__(self, run, eps_state=2.**-53, eps_flux=2.**-53, delta_form=False):
-        self.run, self.eps_state, self.eps_flux = run, eps_state, eps_flux
-        self.delta_form = delta_form
+    def __init__(self, run, fp32=False):
+        self.run, self.fp32, self.eps = run, fp32, 2.**-24 if fp32 else 2.**-53
         w1 = [w[1] for w in run.weights]
         self.later = [float(np.prod(w1[s + 1:])) for s in range(len(w1))]
-        self.cell, self.limit, self.gross = [], [], []
-        self.area, self.vol = [], []
+        self.cell, self.gross, self.area, self.vol = [], [], [], []
         for b in run.blocks:
             c = b.module("coord")
             self.vol.append(owned(b, c.cell_volume()).double())
@@ -154,53 +156,49 @@ class Bound:
         self.u0 = self.us = None
 
     def __call__(self, when, s, dt, state):
-        u = [mass_rows(owned(b, v["hydro_u"])).abs()
-             for b, v in zip(self.run.blocks, state)]
         if when == "before":
-            self.us = u
+            self.us = [mass_rows(owned(b, v["hydro_u"])).abs()
+                       for b, v in zip(self.run.blocks, state)]
             if s == 0:
-                self.u0 = u
+                self.u0 = self.us
                 self.steps += 1
             return
         w0, w1, w2 = self.run.weights[s]
         for i, b in enumerate(self.run.blocks):
-            if len(self.cell) <= i:
-                self.cell.append(torch.zeros_like(u[i]))
-                self.limit.append(torch.zeros_like(u[i]))
-                self.gross.append(None)
-            p = torch.zeros_like(u[i])
+            u0, us = self.u0[i], self.us[i]
             T = [mass_rows(owned(b, b.buffer(f"hydro.F{d}"), d)).abs() for d in (1, 2, 3)]
+            p = torch.zeros_like(u0)
             for d in (1, 2, 3):
                 f, ax = T[d - 1] * self.area[i][d - 1], 4 - d
                 n = f.shape[ax]
                 p += f.narrow(ax, 0, n - 1) + f.narrow(ax, 1, n - 1)
-            c, V = self.later[s], self.vol[i]
-            kept = w0 * self.u0[i] + w1 * self.us[i]
-            k_u, k_du = (5., 14.) if self.delta_form else (3., 9.)
-            size = self.u0[i] + self.us[i] if self.delta_form else kept
-            self.cell[i] += c * (k_u * size * V + k_du * w2 * dt * p)
-            self.limit[i] += c * (2. * self.us[i] * V + kept * V + w2 * dt * p + u[i] * V)
-            G = [c * w2 * dt * t for t in T]
-            self.gross[i] = G if self.gross[i] is None else [
-                a + g for a, g in zip(self.gross[i], G)]
+            if self.fp32:
+                e = ((2 + 5 * w1) * u0 + 5 * w1 * us) * self.vol[i] + 13 * w2 * dt * p
+            else:
+                e = 3 * (w0 * u0 + w1 * us) * self.vol[i] + 8 * w2 * dt * p
+            G = [self.later[s] * w2 * dt * t for t in T]
+            if len(self.cell) <= i:
+                self.cell.append(torch.zeros_like(e))
+                self.gross.append([torch.zeros_like(g) for g in G])
+            self.cell[i] += self.later[s] * e
+            for total, g in zip(self.gross[i], G):
+                total += g
 
     def of(self, blocks, box, row):
         """(B_state, B_register, B_sum) of a box"""
-        m = oracle.rows(blocks[0]).index(row)
-        n, N, e64 = len(self.run.weights), self.steps, 2.**-53
-        state = book = summed = 0.
+        m, n = oracle.rows(blocks[0]).index(row), len(self.run.weights)
+        N, e64 = self.steps, 2.**-53
+        state = gross = ends = fixed = 0.
         for r, b in blocks.items():
             on, vol = box[r], b["vol"]
-            state += self.eps_state * self.cell[r][m].cpu().numpy()[on].sum()
-            summed += e64 * 3. * (vol * (abs(b[f"u_end_{row}"]) + abs(b[f"u_start_{row}"])))[on].sum()
-            fixed = on & (b[f"eoscorr_{row}"] != 0)
-            summed += e64 * (2 * n + 5 + N) * self.limit[r][m].cpu().numpy()[fixed].sum()
+            state += self.cell[r][m].cpu().numpy()[on].sum()
+            ends += (vol * (abs(b[f"u_end_{row}"]) + abs(b[f"u_start_{row}"])))[on].sum()
+            fixed += (vol * abs(b[f"eoscorr_{row}"]))[on].sum()
             for d in (1, 2, 3):
                 face = oracle.canonical_faces(blocks, box, r, d) != 0
-                g = (b[f"area{d}"] * self.gross[r][d - 1][m].cpu().numpy())[face].sum()
-                book += self.eps_flux * (2 * n + 3) * g
-                summed += e64 * (N + 2) * g
-        return state, book, summed
+                gross += (b[f"area{d}"] * self.gross[r][d - 1][m].cpu().numpy())[face].sum()
+        return (self.eps * state, (3 * n + 1 if self.fp32 else 2 * n + 1) * self.eps * gross,
+                e64 * ((N + 1) * gross + 2 * ends + (3 * n + 3 + N) * fixed))
 
 
 def advance(run, state, dt, hook=None):
@@ -288,17 +286,20 @@ def check_boxes(blocks, bound, what, corrected=(), gate=True):
                 assert x["gross"] > 1e6 * B, (what, name, row, x, B)
             if row in corrected:
                 bare, _ = oracle.residual(blocks, box, row, correction=False)
-                assert abs(bare) > 1e6 * B, (what, name, row, "no correction", bare, B)
+                clear = 1e6 if gate else 1e3  # an FP32 bound is 2^29 larger
+                assert abs(bare) > clear * B, (what, name, row, "no correction", bare, B)
     print(f"  {what}: worst |R|/B {worst:.4f}")
     return worst
 
 
 def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False,
-            steps=6, implicit=0):
+            steps=6, implicit=0, form=None):
     """two chained intervals of the six-panel run; returns their files"""
     what = f"{device} {execution} {scheme} nb{nb}" + (" bad" if bad else "") \
-        + (" redo" if redo else "") + (f" vic{implicit}" if implicit else "")
-    run = Run(sphere_deck(nb, scheme, execution=execution, dt=3., implicit=implicit),
+        + (" redo" if redo else "") + (f" vic{implicit}" if implicit else "") \
+        + (f" perturbation {form}" if form else "")
+    run = Run(sphere_deck(nb, scheme, execution=execution, dt=3., implicit=implicit,
+                          perturbation=bool(form), precision=form or "float64"),
               device, redo=redo)
     state = sphere_state(run)
     dt = 1.
@@ -306,7 +307,8 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
     if bad:
         spoil(run, state, nb)
     run.mesh.make_outputs(state, 0.)
-    files, bound = [run.file(0)], Bound(run)
+    fp32 = form == "float32"
+    files, bound = [run.file(0)], Bound(run, fp32)
     for n in range(steps):
         retries = advance(run, state, dt, bound)
         # the restore repairs the bad state, so the second attempt stands
@@ -322,7 +324,7 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
                 assert (sed[..., [0, -1]] == 0).all() and (b["xfer1_rain"][..., [0, -1]] == 0).all()
                 assert not any(b[f"sed1_{row}"].any() for row in ("rho", "vapor", "cloud"))
             hit = ("vapor", "rain") if bad and len(files) == 2 else ()
-            check_boxes(last, bound, what, hit)
+            check_boxes(last, bound, what, hit, gate=not fp32 and not implicit)
             for r, b in last.items():
                 assert b["@accepted_steps"] == 3 and b["@accepted_dt_sum"] == 3 * dt
                 assert b["@interval_end"] == run.time == b["@interval_start"] + 3.
@@ -332,7 +334,7 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
                     whole = oracle.fsum([v])
                     assert abs(whole - b["@amount"][f"eoscorr_{row}"]) <= \
                         1e-13 * np.abs(v).sum(), (what, row, whole)
-            bound = Bound(run)
+            bound = Bound(run, fp32)
     report = run.mesh.execution_report() if execution == "cuda-graph" else None
     if report:  # captured once: neither a retry nor a write recaptures
         assert report["eager"] == 0 and report["captures"] == len(run.weights) * len(run.blocks), report
@@ -395,11 +397,12 @@ def retry_leaves_nothing(device, execution="eager"):
     same(*out, f"{device} {execution}: a retried and a plain run")
 
 
-def key_off_state(device, execution="eager"):
+def key_off_state(device, execution="eager", form=None):
     """the output changes no bit of the state"""
     final = []
     for on in (True, False):
-        run = Run(sphere_deck(nb=2, execution=execution, face_flux=on, dt=3.), device)
+        run = Run(sphere_deck(nb=2, execution=execution, face_flux=on, dt=3.,
+                              perturbation=bool(form), precision=form or "float64"), device)
         state = sphere_state(run)
         run.mesh.make_outputs(state, 0.)
         for _ in range(4):
@@ -410,7 +413,8 @@ def key_off_state(device, execution="eager"):
         final.append([v["hydro_u"].cpu().clone() for v in state])
         run.close()
     assert all(torch.equal(a, b) for a, b in zip(*final))
-    print(f"  {device} {execution}: the state with and without the output is bitwise equal")
+    print(f"  {device} {execution} {form or ''}: the state with and without the output "
+          "is bitwise equal")
 
 
 def whole_domain(device):
@@ -545,9 +549,19 @@ def refusals():
             lambda d: d["outputs"][0].update(precision="float32"))
     refused("does not combine", lambda d: d["outputs"][0].update(combine=True))
     refused("acoustic-filter", lambda d: d["dynamics"].update({"acoustic-filter": True}))
-    for path in os.listdir("."):
-        if path.startswith("face_flux_"):
-            shutil.rmtree(path)
+    from snapy import EmbeddedBoundaryGeometry
+
+    run = Run(slab_deck(), "cpu")
+    for b in run.blocks:
+        x, y, z = (b.module("coord").buffer(f"x{d}f") for d in (1, 2, 3))
+        phi = (x - 3.1e3).expand(z.numel(), y.numel(), -1)
+        b.set_embedded_boundary(EmbeddedBoundaryGeometry.from_level_set(phi, x, y, z))
+    try:
+        run.mesh.make_outputs(slab_state(run), 0.)
+    except RuntimeError as e:
+        assert "does not cover embedded boundaries" in str(e), str(e)[:400]
+    else:
+        raise AssertionError("not refused: an embedded boundary")
     print("  the uncovered configurations are refused")
 
 
@@ -568,7 +582,14 @@ def main():
         closure(device, nb=2, execution=modes[0], bad=True, redo=redo)
     for scheme in ("rk1", "rk2", "rk3s4"):
         closure(device, scheme=scheme, bad=True)
-    closure(device, execution=modes[0], implicit=9)
+    closure(device, execution=modes[0], implicit=9)  # reported: no bound derived
+    # the perturbation form (#439): an FP64 state is held to the bound; an FP32
+    # state is reported beside its own
+    closure(device, nb=2, execution=modes[0], form="float64")
+    runs = [closure(device, execution=m, form="float32", bad=True)[0] for m in modes]
+    same(runs[0], runs[-1], f"{device} FP32 state: {modes[0]} and {modes[-1]}")
+    closure(device, nb=2, execution=modes[0], form="float32")
+    key_off_state(device, modes[0], "float32")
     dry_floor(device)
     whole_domain(device)
     retry_leaves_nothing(device, modes[0])

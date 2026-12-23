@@ -142,6 +142,13 @@ TEST(LimiterLedger, weighs_each_call_by_the_combines_after_it) {
   }
 }
 
+TEST(LimiterLedger, state_weights_that_miss_one_are_refused) {
+  // as pyharp 2.6.5 ended rk3: 1/3 and 2/3 as doubles do not sum to 1
+  auto w = stages("rk3");
+  w[2].wght0(1. / 3.).wght1(2. / 3.);
+  EXPECT_THROW(LimiterLedger(w, 6, {1, 1, 1}), std::exception);
+}
+
 TEST(LimiterLedger, a_retry_drops_the_attempt_and_keeps_the_restore) {
   LimiterLedger ledger(stages("rk2"), 6, {1, 1, 1});
   auto state = torch::zeros({6, 1, 1, 1}, torch::kFloat64);
