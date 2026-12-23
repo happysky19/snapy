@@ -230,9 +230,13 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! E+P is then the conserved invariant: E+PE_d checks measure the wrong one
   bool radial_exact_work() const;
   //! Conservative pressure correction after the hydro and tracer transfers.
+  //! dt is read only to post its transfers (post_acoustic).
   void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du,
                                  Variables const& vars = {},
-                                 torch::Tensor ds = {});
+                                 torch::Tensor ds = {}, StepDt const& dt = {});
+  //! add the filter's 3-D mass and species transfers to the register's totals,
+  //! after every reader of the stage (the face_flux output sets it)
+  bool post_acoustic = false;
   //! the x1 neighbour blocks {below, above} across a split, non-periodic x1
   //! column, -1 where there is none (as the W reference relay pairs them)
   std::pair<int, int> x1_neighbors() const;
