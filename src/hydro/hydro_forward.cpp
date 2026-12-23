@@ -1620,7 +1620,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   // When tracers ride on dry mass the filter needs their provisional
   // increments too. The mesh runs it after the matching tracer transfers.
   if (options->acoustic_filter() && !has_scalars)
-    filter_acoustic_increment(w, du);
+    filter_acoustic_increment(w, du, {}, {}, dt);
   return du;
 }
 
