@@ -132,13 +132,24 @@ and row, always positive. The FP32 means reach 3.1 standard errors at most and h
   as in the explicit runs, because the Runge-Kutta combine dominates. The posted transfers, prefix sum included, gave at most
   $2\times10^{-6}$ of $R$ with 1 s steps and 0.15% with 60 s steps (CPU).
 - **Changes the output does not record:** forcing, saturation adjustment, chemistry, changes made outside snapy.
-- **A vertical implicit solve in FP32** (`implicit-precision: float32`) on an FP64 state. Its round-off is FP32's, about
-  $10^{-12}$ to $5\times10^{-11}$ of the mass in the box, far above the FP64 bound.
+- **A vertical implicit solve in FP32** (`implicit-precision: float32`) on an FP64 state. Its round-off is FP32's, far
+  above the FP64 bound, and its size depends on the step. Relative to a row's mass in the box, its worst residual
+  over an interval was $5\times10^{-12}$ to $5\times10^{-11}$ with 1 s steps in our runs (a two-block Cartesian slab, 10 x 12 and
+  40 x 48 cells, three steps per interval, CPU and CUDA). Jiheng's review runs gave $1.7\times10^{-11}$ with 1 s steps and
+  $1.5\times10^{-9}$ with 10 s steps. None of these is an upper limit.
 - **Two copies of a shared face.** The bound assumes they are equal. The test compares them bit for bit
   first, before the canonical copy replaces the other. One case differs: the periodic x3 wrap of a spherical-polar
   grid, after a limiter repair within reach of it. The ghost cell widths there (`dx3f`, differences of the rounded face
   angles) are rounded apart from the owner's, the repair weighs the column with them, and the two repaired columns
-  differ by round-off. The fluxes built from them can then differ in any row. In stages with random negative
-  cells the copies differed in up to 2% of the wrap values, by at most $10^{-15}$ of the row's largest flux in our runs
-  and $2.4\times10^{-15}$ in a review run. Where the flux itself is close to zero that is many units in the last place, up to
-  $1.3\times10^4$ in the review. With a ring whose cell width is exact in binary (24 cells of 0.25) no value differs.
+  differ by round-off. The fluxes built from them can then differ in any row. In our stages with random negative
+  cells the copies differed in up to 2% of the wrap values. The difference is a few $10^{-15}$ of the row's largest flux
+  at most, but many units in the last place (ulp) where the flux itself is close to zero:
+
+  | Run | Largest difference, relative | Largest difference in ulp of the face |
+  |---|---|---|
+  | Ours, 1 and 2 x 2 blocks, 12 and 48 cells in x2, 24 in x3, CPU and CUDA | $9.3\times10^{-16}$ of the row's largest flux | 104, in one stage |
+  | Jiheng's review | $2.4\times10^{-15}$ of the row's largest flux | 79 |
+  | Linfeng's review | about $10^{-16}$ of the largest flux | $1.3\times10^4$, in one stage |
+
+  The reviews used their own states, whose setups we did not record. With a ring whose cell width is exact in
+  binary (24 cells of 0.25) no value differs.

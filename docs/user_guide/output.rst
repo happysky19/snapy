@@ -263,8 +263,10 @@ over its cells and its boundary faces, with ``outward`` +1 on a cell's upper
 face and -1 on its lower one. The residual is round-off;
 ``docs/derivations/face-flux-budget.md`` bounds it, for one output interval,
 for an FP64 and for an FP32 state. With ``implicit-precision: float32`` on an
-FP64 state it is the round-off of that FP32 solve, about 1e-12 to 5e-11 of the
-mass in the box. The default, ``auto``, solves in FP64 there.
+FP64 state it is the round-off of that FP32 solve, and its size depends on the
+step: 5e-12 to 5e-11 of the mass in the box with 1 s steps in our tests, and
+1.5e-9 with 10 s steps in a review run. These are measured values, not an upper
+limit. The default, ``auto``, solves in FP64 there.
 
 **What xfer contains.** ``xfer1`` is the full x1 transfer, settling included, so
 a budget closes from ``xfer1`` alone. ``sed1`` is the part of ``xfer1`` due to
@@ -298,8 +300,9 @@ once.
 The two copies are equal bit for bit, with one exception. On a spherical-polar
 grid the ghost cell widths across the periodic x3 wrap are rounded apart from
 the owner's. After an EOS limiter repair near the wrap the two copies can then
-differ by round-off, in any row: around 1e-15 of the row's largest flux or less,
-which is many units in the last place where the flux itself is close to zero.
+differ by round-off, in any row: a few 1e-15 of the row's largest flux in the
+runs so far, which is many units in the last place where the flux itself is
+close to zero.
 
 **Interval.** The attributes ``interval_start``, ``interval_end``,
 ``accepted_dt_sum`` and ``accepted_steps`` describe it. It begins at the first
