@@ -607,6 +607,7 @@ def means(device):
             for r, b in run.file(n).items():
                 inside = [(w, f[r]) for t, w, f in samples
                           if b["@interval_start"] < t <= b["@interval_end"]]
+                assert b["@mean_samples"] == len(inside)
                 assert sum(w for w, _ in inside) == b["@accepted_dt_sum"]
                 assert len(inside) == b["@accepted_steps"] == 3
                 mean = sum(w * f for w, f in inside) / b["@accepted_dt_sum"]
@@ -619,6 +620,31 @@ def means(device):
     assert n == 3
     run.close()
     print(f"  {device}: two intervals are the means' intervals")
+
+
+def labels():
+    """the file names the implicit solve's precision, and counts the samples of
+    a loop that calls make_outputs less often than it steps"""
+    for implicit, solve, label in ((0, "auto", "none"), (9, "auto", "float64"),
+                                   (9, "float32", "float32, failed columns float64")):
+        d = slab_deck()
+        d["forcing"] = {"const-gravity": {"grav1": -10.}}
+        if implicit:
+            d["integration"].update({"implicit-scheme": implicit, "implicit-precision": solve})
+        run = Run(d, "cpu")
+        state = slab_state(run)
+        run.mesh.make_outputs(state, 0.)
+        advance(run, state, 1.)
+        run.mesh.make_outputs(state, run.time)
+        advance(run, state, 1.)
+        advance(run, state, 1.)
+        run.mesh.make_outputs(state, run.time)
+        for b in run.file(1).values():
+            assert b["@implicit_precision"] == label, b["@implicit_precision"]
+            assert ("implicit solve in " + label in b["@precision"]) == (implicit > 0)
+            assert (b["@accepted_steps"], b["@mean_samples"]) == (3, 2)
+        run.close()
+    print("  the files name the implicit solve's precision and count the means' samples")
 
 
 def refusals():
@@ -701,6 +727,7 @@ def main():
     key_off_state(device, modes[0])
     if device == "cpu":
         means(device)
+        labels()
         refusals()
     os.chdir("..")
     shutil.rmtree(where)

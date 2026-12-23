@@ -55,7 +55,8 @@ void FaceFluxConsumer::request(MeshBlockImpl* pmb) {
       !hydro.options->acoustic_filter() || (cells.nx2() > 1 && cells.nx3() > 1),
       "Output type 'face_flux' covers dynamics.acoustic-filter on 3-D "
       "grids only: in a plane or a column the filter moves mass between "
-      "cells that share no face.");
+      "cells that share no face. Set dynamics.acoustic-filter: false or remove "
+      "this output.");
   hydro.post_acoustic = hydro.options->acoustic_filter();
   auto& freg = pmb->phydro->flux_register();
   TORCH_CHECK(!torch::Device(pmb->options->device_str()).is_mps(),

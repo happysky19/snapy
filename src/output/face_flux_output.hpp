@@ -30,6 +30,8 @@ class FaceFluxOutput : public OutputType {
  private:
   MeshBlockImpl* _block = nullptr;
   FaceFluxConsumer _consumer;
+  int64_t _mean_samples = 0;  //!< make_outputs calls since the interval began
+  double _last_time = 0.;     //!< the time of the last one
 };
 
 }  // namespace snap
