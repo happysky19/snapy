@@ -129,6 +129,69 @@ horizontal face grids (``x2`` and ``x3`` face axes) until a per-panel face axis
 is designed. ``precision: float64`` writes every variable, the coordinates
 included, as float64; the default is float32; ``time`` is always float64.
 
+Device-resident fields. The sink takes the fields where the model holds them:
+on a CUDA run with an ADIOS2 built with CUDA every field is Put from device
+memory (no host copy); with an ADIOS2 built without CUDA the sink copies the
+field to the host first. Nothing in the deck selects this. ADIOS2 copies a
+device buffer on the CUDA default stream, which does not wait for torch's
+streams, so the sink synchronizes the device before each device Put; a
+``StatsLevel: "0"`` case in ``tests/test_adios2_sst.cpp`` guards that
+ordering (with the default statistics ADIOS2's own min/max pass happens to
+synchronize the device as well, which would hide a missing wait).
+
+Restart. A BP5 stream appends on a restart. The writer numbers every record
+it emits (``file_number``) and the restart file restores that counter, so the
+store keeps exactly the first ``file_number`` records and the run appends
+after them: records written past the last restart dump by the run that died
+are overwritten by the replay, as the NetCDF file numbering overwrites them. A
+store with fewer steps than the restart counter is refused by name. SST is a
+live stream and always starts fresh.
+
+SST. The stream is opened with ``RendezvousReaderCount 0``, ``QueueLimit 3``,
+``QueueFullPolicy Discard``, ``ReserveQueueLimit 1`` and ``MarshalMethod BP5``
+(``engine_params`` overrides any of them): the model never waits for a reader,
+a reader may attach late, and a slow reader cannot stall the model (it loses
+steps instead). The queue holds at most three steps of the output payload per
+process stream. A reader that attaches while the stream is open is admitted
+by the writer inside its next output step (SST services late registrations in
+``EndStep``), so it joins at the next output, at the earliest with the newest
+kept step; a reader that must see the first step asks for it with
+``engine_params: {RendezvousReaderCount: "1"}``, which holds the first output
+until a reader is attached. With a reader attached, the step that would
+overfill the queue is the one dropped (ADIOS2 discards the newest step then,
+the oldest when no reader is attached); closing the stream delivers the
+queued steps to an attached reader first. A reader that dies without closing
+(killed) leaves the writer to finish on its own. ``tests/test_adios2_sst.cpp``
+holds one test per promise, with a C++ reader in a child process linked to
+the same ADIOS2 as the writer (SST serves one control manager per process, so
+the reader cannot share the writer's process): no reader; a rendezvous reader
+from ``engine_params`` receiving every step bitwise; a late reader joining at
+the next step; a slow reader losing steps while the writer never waits; the
+reader killed mid-stream; and, on a CUDA build, a field produced on a
+non-default torch stream read back bitwise from BP5.
+
+Reading. ``examples/adios2_reader.py`` assembles a BP5 output from its process
+streams and ``examples/adios2_sst_reader.py`` follows a running SST output;
+both use the adios2 Python bindings:
+
+.. code-block:: python
+
+    import sys; sys.path.insert(0, "examples")
+    from adios2_reader import Run
+
+    run = Run("out", "simulation", "out1")
+    print(run.steps, run.variables())
+    rho = run.read("rho")        # [x1, x3, x2] or [x1, face, x3, x2]
+    lon = run.read("lon")        # [face, x3, x2] on the cubed sphere
+
+.. code-block:: bash
+
+    python examples/adios2_reader.py out simulation out1 rho
+    python examples/adios2_sst_reader.py out simulation out1 --timeout 60
+
+The SST reader must use the adios2 Python bindings of the ADIOS2 version the
+writer links: BP5 files read across versions, an SST stream does not.
+
 Accumulated Face Fluxes
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -198,14 +261,31 @@ mass is ``rho`` plus the species. For a set of cells,
 
 over its cells and its boundary faces, with ``outward`` +1 on a cell's upper
 face and -1 on its lower one. ``sed1`` does not enter. The residual is
-round-off; ``docs/derivations/face-flux-budget.md`` bounds it.
+round-off; ``docs/derivations/face-flux-budget.md`` bounds it for an FP64 and for
+an FP32 state. With ``implicit-precision: float32`` on an FP64 state it is the
+round-off of that FP32 solve, about 1e-12 to 5e-11 of the mass in the box. The
+default, ``auto``, solves in FP64 there.
+
+**Precision.** The attributes ``precision`` and ``implicit_precision`` name the
+precision of the state, of the step fields and of the vertical implicit solve
+(``none``, ``float64`` or ``float32``). With an FP32 state
+(``dynamics.perturbation`` and ``precision: float32``) the stages of a step are
+summed in FP32, and only the sum over the steps is FP64.
 
 **Shared faces.** Two blocks that share a face both store it. Take it once, from
 the block whose ``owner`` is 1. Across side ``s`` the value here is ``sign[s]``
 times the value on side ``peer_side[s]`` of block ``peer_rank[s]``, with the
 index along the edge reversed when ``reversed[s]`` is 1. On the cubed sphere an
 x3 face can meet an x2 face. ``tests/face_flux_oracle.py`` is a complete reader
-that does this without snapy.
+that does this without snapy. Blocks split in x1 both store the face between
+them too. There is no ``owner1``: the two copies are equal, so count that face
+once.
+
+The two copies are equal bit for bit, with one exception. On a spherical-polar
+grid the ghost cell widths across the periodic x3 wrap are rounded apart from
+the owner's. After an EOS limiter repair near the wrap the two copies can then
+differ by round-off, in any row: around 1e-15 of the row's largest flux or less,
+which is many units in the last place where the flux itself is close to zero.
 
 **Interval.** The attributes ``interval_start``, ``interval_end``,
 ``accepted_dt_sum`` and ``accepted_steps`` describe it. It begins at the first
@@ -214,8 +294,9 @@ that does this without snapy.
 partial last interval is not written, and a restart begins a new interval at its
 first ``make_outputs`` call. The means weight each sample by the time since the
 previous ``make_outputs`` call, so they weight every accepted step only when the
-run loop calls ``make_outputs`` after each one. The fluxes include every
-accepted step either way.
+run loop calls ``make_outputs`` after each one. ``mean_samples`` is the number of
+samples in the interval; it then equals ``accepted_steps``. The fluxes include
+every accepted step either way.
 
 **Not recorded:** forcing, the saturation adjustment, chemistry (with the
 limiter call inside it), passive scalars, and changes made to the state outside
@@ -226,72 +307,14 @@ contains the mass and species the filter exchanges between neighbouring cells.
 In a plane or a column the filter also moves mass between cells that share no
 face, and the output refuses to run with it.
 
+**Memory.** The output roughly doubles the GPU memory held between steps: from
+2,486 to 5,149 MiB for six FP64 blocks of 40 x 96 x 96 cells with three species.
+Without the output nothing is added.
+
 **Refused at setup:** embedded boundaries (at the first ``make_outputs``),
-``dynamics.acoustic-filter`` in a plane or a column, integrators other than
-``rk1``, ``rk2``, ``rk3`` and ``rk3s4``, and a device without float64.
-
-Device-resident fields. The sink takes the fields where the model holds them:
-on a CUDA run with an ADIOS2 built with CUDA every field is Put from device
-memory (no host copy); with an ADIOS2 built without CUDA the sink copies the
-field to the host first. Nothing in the deck selects this. ADIOS2 copies a
-device buffer on the CUDA default stream, which does not wait for torch's
-streams, so the sink synchronizes the device before each device Put; a
-``StatsLevel: "0"`` case in ``tests/test_adios2_sst.cpp`` guards that
-ordering (with the default statistics ADIOS2's own min/max pass happens to
-synchronize the device as well, which would hide a missing wait).
-
-Restart. A BP5 stream appends on a restart. The writer numbers every record
-it emits (``file_number``) and the restart file restores that counter, so the
-store keeps exactly the first ``file_number`` records and the run appends
-after them: records written past the last restart dump by the run that died
-are overwritten by the replay, as the NetCDF file numbering overwrites them. A
-store with fewer steps than the restart counter is refused by name. SST is a
-live stream and always starts fresh.
-
-SST. The stream is opened with ``RendezvousReaderCount 0``, ``QueueLimit 3``,
-``QueueFullPolicy Discard``, ``ReserveQueueLimit 1`` and ``MarshalMethod BP5``
-(``engine_params`` overrides any of them): the model never waits for a reader,
-a reader may attach late, and a slow reader cannot stall the model (it loses
-steps instead). The queue holds at most three steps of the output payload per
-process stream. A reader that attaches while the stream is open is admitted
-by the writer inside its next output step (SST services late registrations in
-``EndStep``), so it joins at the next output, at the earliest with the newest
-kept step; a reader that must see the first step asks for it with
-``engine_params: {RendezvousReaderCount: "1"}``, which holds the first output
-until a reader is attached. With a reader attached, the step that would
-overfill the queue is the one dropped (ADIOS2 discards the newest step then,
-the oldest when no reader is attached); closing the stream delivers the
-queued steps to an attached reader first. A reader that dies without closing
-(killed) leaves the writer to finish on its own. ``tests/test_adios2_sst.cpp``
-holds one test per promise, with a C++ reader in a child process linked to
-the same ADIOS2 as the writer (SST serves one control manager per process, so
-the reader cannot share the writer's process): no reader; a rendezvous reader
-from ``engine_params`` receiving every step bitwise; a late reader joining at
-the next step; a slow reader losing steps while the writer never waits; the
-reader killed mid-stream; and, on a CUDA build, a field produced on a
-non-default torch stream read back bitwise from BP5.
-
-Reading. ``examples/adios2_reader.py`` assembles a BP5 output from its process
-streams and ``examples/adios2_sst_reader.py`` follows a running SST output;
-both use the adios2 Python bindings:
-
-.. code-block:: python
-
-    import sys; sys.path.insert(0, "examples")
-    from adios2_reader import Run
-
-    run = Run("out", "simulation", "out1")
-    print(run.steps, run.variables())
-    rho = run.read("rho")        # [x1, x3, x2] or [x1, face, x3, x2]
-    lon = run.read("lon")        # [face, x3, x2] on the cubed sphere
-
-.. code-block:: bash
-
-    python examples/adios2_reader.py out simulation out1 rho
-    python examples/adios2_sst_reader.py out simulation out1 --timeout 60
-
-The SST reader must use the adios2 Python bindings of the ADIOS2 version the
-writer links: BP5 files read across versions, an SST stream does not.
+``dynamics.acoustic-filter`` in a plane or a column (set it to ``false`` or
+remove the output), integrators other than ``rk1``, ``rk2``, ``rk3`` and
+``rk3s4``, and a device without float64.
 
 
 Output Variables

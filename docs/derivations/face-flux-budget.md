@@ -104,10 +104,36 @@ The test takes $q_f$ from the difference of the register totals of two runs, wit
 or a column the filter also joins cells two and three apart and across diagonals. No single face carries those
 transfers, and the output refuses the combination.
 
-## 6. What the bound does not cover
+## 6. The sum over many intervals
+
+The bound holds for one interval, and the bounds of several add up. So do the residuals. Measured over 200
+intervals of three 1 s steps on the closed sphere, for the six boxes and four rows of the test, one block per panel:
+the residual of one interval does not grow, and the running total grows as $n^p$ with the number of intervals,
+
+| $p$ | CPU | CUDA |
+|---|---|---|
+| FP64, explicit | 0.94 | 0.93 |
+| FP64, vertical implicit correction | 0.92 | 0.96 |
+| FP32 state | 0.64 | 0.39 |
+
+($p=1/2$ for independent roundings, $1$ for a steady one.) The FP64 residuals have a small mean, a median of 5 to 7
+standard errors from zero, so their total is nearly steady. The FP32 residuals have none that 200 intervals
+resolve. Their total can still look steady for a while: the vapor row alone gives $p$ = 0.75 (CPU) and 0.73 (CUDA) over
+the first 100 intervals, where its total reaches up to $3\times10^{-7}$ of the vapor in a box, and 0.57 and 0.47 over all
+200, where most of the totals have fallen again.
+
+## 7. What the bound does not cover
 
 - **Vertical implicit correction.** Its species transfers enter the register as a prefix sum over the column,
   whose rounding is not in the terms above. The test reports $R$ for it and does not hold it to $B$.
 - **Changes the output does not record:** forcing, saturation adjustment, chemistry, changes made outside snapy.
+- **A vertical implicit solve in FP32** (`implicit-precision: float32`) on an FP64 state. Its round-off is FP32's, about
+  $10^{-12}$ to $5\times10^{-11}$ of the mass in the box, far above the FP64 bound.
 - **Two copies of a shared face.** The bound assumes they are equal. The test compares them bit for bit
-  first, before the canonical copy replaces the other.
+  first, before the canonical copy replaces the other. One case differs: the periodic x3 wrap of a spherical-polar
+  grid, after a limiter repair within reach of it. The ghost cell widths there (`dx3f`, differences of the rounded face
+  angles) are rounded apart from the owner's, the repair weighs the column with them, and the two repaired columns
+  differ by round-off. The fluxes built from them can then differ in any row. In stages with random negative
+  cells the copies differed in up to 2% of the wrap values, by at most $10^{-15}$ of the row's largest flux in our runs
+  and $2.4\times10^{-15}$ in a review run. Where the flux itself is close to zero that is many units in the last place, up to
+  $1.3\times10^4$ in the review. With a ring whose cell width is exact in binary (24 cells of 0.25) no value differs.
