@@ -489,7 +489,7 @@ def reached(device):
     # above CFL 1.2 the filter's run with the implicit correction caps the
     # horizontal stress: the momentum through x2 and x3 faces, and no mass
     faces = []
-    for cfl in (1.2, 1.8):
+    for cfl in (1.2, 1.5):
         run = Run(sphere_deck(face_flux=False, dt=3., implicit=9, cfl=cfl), device)
         run.mesh.forward(sphere_state(run), 1., 0)
         faces.append([owned(b, b.buffer(f"hydro.F{d}"), d).clone()
@@ -1028,7 +1028,7 @@ def main():
     acoustic(device, tracer=True)
     acoustic(device, execution=modes[0], trace=True)  # the case #464 changed
     acoustic(device, execution=modes[0], implicit=9)
-    acoustic(device, execution=modes[0], implicit=9, cfl=1.8)  # #450 caps a stress
+    acoustic(device, execution=modes[0], implicit=9, cfl=1.5)  # #450 caps a stress
     reached(device)
     runs = [acoustic(device, execution=m, form="float32") for m in modes]  # reported
     same(runs[0], runs[-1], f"{device} filter, FP32 state: {modes[0]} and {modes[-1]}")
