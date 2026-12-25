@@ -356,11 +356,13 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
         spoil(run, state)
     run.mesh.make_outputs(state, 0.)
     fp32 = form == "float32"
-    files, bound = [run.file(0)], Bound(run, fp32)
+    files, bound, dry = [run.file(0)], Bound(run, fp32), 0.
     for n in range(steps):
         retries = advance(run, state, dt, bound)
         # the restore repairs the bad state, so the second attempt stands
         assert retries == (1 if bad and redo and n == 0 else 0), (what, n, retries)
+        if implicit and dt > 1.:  # the dry limit's mark, cleared at every step's start
+            dry = max(dry, *(b.buffer("hydro.icorr.dry_clamp_step").item() for b in run.blocks))
         run.mesh.make_outputs(state, run.time)
         if run.time % (3. * dt) == 0.:
             files.append(run.file(len(files)))
@@ -388,11 +390,14 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
     if report:  # captured once: neither a retry nor a write recaptures
         assert report["eager"] == 0 and report["captures"] == len(run.weights) * len(run.blocks), report
     if implicit and dt > 1.:
-        # the implicit solve's donor limits cut transfers: the mass moved misses the
-        # mass requested, by round-off without a cut
+        # the implicit solve's donor limits cut species transfers (rain's, but for traces)
+        # and no dry one: without a dry mark, the mass moved can miss the mass requested,
+        # beyond round-off, only by what the species were cut
         miss = max(b.buffer("hydro.icorr.clamp_residual").item() for b in run.blocks)
-        assert miss > 1e-4, (what, "no transfer was limited", miss)
-        print(f"  {what}: the donor limits cut up to {miss:.1e} of a face's transfer")
+        assert dry == 0., (what, "a dry transfer was limited")
+        assert miss > 1e-4, (what, "no species transfer was limited", miss)
+        print(f"  {what}: the donor limits cut species by up to {miss:.1e} of a face's mass "
+              "transfer, dry gas not at all")
     # the positivity limiter cut fluxes, the settling share's included
     assert sum(int(b.buffer("hydro.positivity_hits")) for b in run.blocks) > 0
     final = [owned(b, v["hydro_u"]).cpu() for b, v in zip(run.blocks, state)]
@@ -1020,7 +1025,7 @@ def main():
     for scheme in ("rk1", "rk2", "rk3s4"):
         closure(device, scheme=scheme, bad=True)
     closure(device, execution=modes[0], implicit=9)  # held to the explicit bound
-    closure(device, execution=modes[0], implicit=9, steps=3, dt=150.)  # its donor limits act
+    closure(device, execution=modes[0], implicit=9, steps=3, dt=150.)  # it limits species
     # the perturbation form (#439): an FP64 state is held to the bound; an FP32
     # state is reported beside its own
     closure(device, nb=2, execution=modes[0], form="float64")
