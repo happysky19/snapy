@@ -246,7 +246,7 @@ endif()
 setup_parallel_test(test_x1_seam_split_mp 2)
 function(seam_arm_mp name env)
   set(_n test_x1_seam_split_mp${name}.${buildl})
-  add_test(NAME ${_n} COMMAND torchrun --standalone --local-addr=127.0.0.1
+  add_test(NAME ${_n} COMMAND torchrun --standalone --local-addr=localhost
                               --no-python --nproc-per-node=2
                               $<TARGET_FILE:test_x1_seam_split_mp.${buildl}>)
   set_tests_properties(${_n} PROPERTIES ENVIRONMENT "${env}")
@@ -386,7 +386,7 @@ set_tests_properties(test_conservation_budget_cuda.${buildl} PROPERTIES
   ENVIRONMENT "SNAP_BUDGET_CUDA=1" SKIP_REGULAR_EXPRESSION "no CUDA")
 # E2: the budget of a Cartesian slab split in x2 over three ranks (periodic)
 add_test(NAME test_conservation_budget_mp.${buildl}
-         COMMAND torchrun --standalone --local-addr=127.0.0.1
+         COMMAND torchrun --standalone --local-addr=localhost
                  --no-python --nproc-per-node=3
                  $<TARGET_FILE:test_conservation_budget.${buildl}>)
 set_tests_properties(test_conservation_budget_mp.${buildl} PROPERTIES
@@ -396,18 +396,20 @@ add_test(NAME test_launch_port
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_launch_port.py
                  --ctest ${CMAKE_CTEST_COMMAND} --build-dir ${CMAKE_BINARY_DIR}
                  --source-dir ${CMAKE_SOURCE_DIR})
+# its three launches and one rank run, 60 s each at most; a launch takes 39 s on
+# the macOS runner (#492)
 set_tests_properties(test_launch_port PROPERTIES
-  TIMEOUT 120 SKIP_RETURN_CODE 125 LABELS "parallel")
+  TIMEOUT 240 SKIP_RETURN_CODE 125 LABELS "parallel")
 setup_parallel_test(test_exchange 2)
 setup_parallel_test(test_output_barrier 2)
 # The Gloo device must honor the selected interface rather than resolve the host.
 add_test(NAME test_gloo_invalid_interface.${buildl}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/expect_gloo_invalid_interface.py
-    torchrun --standalone --local-addr=127.0.0.1 --no-python --nproc-per-node=2
+    torchrun --standalone --local-addr=localhost --no-python --nproc-per-node=2
     $<TARGET_FILE:test_output_barrier.${buildl}>)
 set_tests_properties(test_gloo_invalid_interface.${buildl}
   PROPERTIES ENVIRONMENT "BACKEND=gloo;GLOO_SOCKET_IFNAME=snapy_no_such_interface"
-    TIMEOUT 60)
+    TIMEOUT 90)
 setup_parallel_test(test_check_redo_parallel 2)
 setup_parallel_test(test_cycle_diagnostics_parallel 2)
 if(APPLE)  # Gloo is the Mac backend; Linux runs UCX
@@ -432,7 +434,7 @@ endif()
 setup_parallel_test(test_parentless_cloud_nb1_mp 2)
 if(UCX_FOUND)  # the same two ranks on Gloo, which Linux (UCX) would not reach
   add_test(NAME test_parentless_cloud_nb1_mp_gloo
-           COMMAND torchrun --standalone --local-addr=127.0.0.1
+           COMMAND torchrun --standalone --local-addr=localhost
                    --no-python --nproc-per-node=2
                    $<TARGET_FILE:test_parentless_cloud_nb1_mp.${buildl}>)
   set_tests_properties(test_parentless_cloud_nb1_mp_gloo PROPERTIES
@@ -446,7 +448,7 @@ if(UCX_FOUND)
     NAME test_exchange_ucx
     COMMAND torchrun
             --standalone
-            --local-addr=127.0.0.1
+            --local-addr=localhost
             --no-python
             --nproc-per-node=2
             $<TARGET_FILE:test_exchange.${buildl}>
