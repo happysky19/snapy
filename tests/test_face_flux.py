@@ -342,16 +342,15 @@ def check_boxes(blocks, bound, what, corrected=()):
 
 
 def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False,
-            steps=6, implicit=0, form=None):
-    """two chained intervals of the six-panel run; returns their files"""
+            steps=6, implicit=0, form=None, dt=1.):
+    """chained intervals of three steps of the six-panel run; returns their files"""
     what = f"{device} {execution} {scheme} nb{nb}" + (" bad" if bad else "") \
         + (" redo" if redo else "") + (f" vic{implicit}" if implicit else "") \
-        + (f" perturbation {form}" if form else "")
-    run = Run(sphere_deck(nb, scheme, execution=execution, dt=3., implicit=implicit,
+        + (f" perturbation {form}" if form else "") + (f" dt{dt:g}" if dt != 1. else "")
+    run = Run(sphere_deck(nb, scheme, execution=execution, dt=3. * dt, implicit=implicit,
                           perturbation=bool(form), precision=form or "float64"),
               device, redo=redo)
     state = sphere_state(run)
-    dt = 1.
     assert run.mesh.max_time_step(state) > dt
     if bad:
         spoil(run, state)
@@ -363,7 +362,7 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
         # the restore repairs the bad state, so the second attempt stands
         assert retries == (1 if bad and redo and n == 0 else 0), (what, n, retries)
         run.mesh.make_outputs(state, run.time)
-        if run.time % 3. == 0.:
+        if run.time % (3. * dt) == 0.:
             files.append(run.file(len(files)))
             last = files[-1]
             check_seams(last, what)
@@ -377,7 +376,7 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
             check_boxes(last, bound, what, hit)
             for r, b in last.items():
                 assert b["@accepted_steps"] == 3 and b["@accepted_dt_sum"] == 3 * dt
-                assert b["@interval_end"] == run.time == b["@interval_start"] + 3.
+                assert b["@interval_end"] == run.time == b["@interval_start"] + 3. * dt
                 for row in oracle.rows(b):
                     assert (b[f"u_start_{row}"] == files[-2][r][f"u_end_{row}"]).all()
                     v = (b["vol"] * b[f"eoscorr_{row}"])
@@ -388,6 +387,12 @@ def closure(device, nb=1, scheme="rk3", execution="eager", bad=False, redo=False
     report = run.mesh.execution_report() if execution == "cuda-graph" else None
     if report:  # captured once: neither a retry nor a write recaptures
         assert report["eager"] == 0 and report["captures"] == len(run.weights) * len(run.blocks), report
+    if implicit and dt > 1.:
+        # the implicit solve's donor limits cut transfers: the mass moved misses the
+        # mass requested, by round-off without a cut
+        miss = max(b.buffer("hydro.icorr.clamp_residual").item() for b in run.blocks)
+        assert miss > 1e-4, (what, "no transfer was limited", miss)
+        print(f"  {what}: the donor limits cut up to {miss:.1e} of a face's transfer")
     # the positivity limiter cut fluxes, the settling share's included
     assert sum(int(b.buffer("hydro.positivity_hits")) for b in run.blocks) > 0
     final = [owned(b, v["hydro_u"]).cpu() for b, v in zip(run.blocks, state)]
@@ -1015,6 +1020,7 @@ def main():
     for scheme in ("rk1", "rk2", "rk3s4"):
         closure(device, scheme=scheme, bad=True)
     closure(device, execution=modes[0], implicit=9)  # held to the explicit bound
+    closure(device, execution=modes[0], implicit=9, steps=3, dt=150.)  # its donor limits act
     # the perturbation form (#439): an FP64 state is held to the bound; an FP32
     # state is reported beside its own
     closure(device, nb=2, execution=modes[0], form="float64")
