@@ -341,7 +341,9 @@ the rest. The terms, each only where its process is on:
   ``xfer3``;
 * the acoustic filter's exchange on a 3-D grid: every row, ``xfer1`` to
   ``xfer3``, but not ``xfer1`` with the vertical implicit correction, where the
-  filter acts in x2 and x3 only;
+  filter acts in x2 and x3 only. On a face of zero area, as at a pole, this
+  part is zero. If the filter moves mass through such a face, as with a periodic
+  x2 boundary there, the run stops with an error;
 * the vertical implicit correction: every row, ``xfer1``;
 * settling: the rows of the settling species, ``xfer1``. It moves no dry air, so
   ``sed1_rho`` is zero.

@@ -308,6 +308,8 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
 // other: weight * delta * min(V_i, V_j). Written per face from the packet's
 // owned and ghost values, which are the neighbour's own, both blocks of a
 // shared face post the same bits. A wall's mirrored halo makes delta zero.
+// A face of zero area, at a pole, has no transfer per area. It posts the
+// transfer itself if that is zero, and else +inf: FaceFluxConsumer stops there.
 void post_box_transfers(snap::FluxRegister &reg,
                         snap::CoordinateImpl const &coord, Tensor packet,
                         int nv, double weight, snap::StepDt const &dt,
@@ -333,15 +335,19 @@ void post_box_transfers(snap::FluxRegister &reg,
     auto donor =
         torch::where(delta > 0., lo.narrow(0, ICY, ny), hi.narrow(0, ICY, ny));
     // the donor limits and the smaller volume, as pair() and fraction()
-    auto moved = torch::maximum(torch::minimum(delta, lo[nv]), -hi[nv]) *
-                 weight * torch::minimum(lo[nv + 1], hi[nv + 1]) /
-                 (faces(area.unsqueeze(0), 0)[0] * dt);
+    auto mass = torch::maximum(torch::minimum(delta, lo[nv]), -hi[nv]) *
+                weight * torch::minimum(lo[nv + 1], hi[nv + 1]);
+    auto size = faces(area.unsqueeze(0), 0)[0];
+    auto moved = mass / (size * dt);
     auto species = moved * donor;
+    auto pole = size == 0.;
+    auto mark = torch::where(mass.abs() > 0.,
+                             std::numeric_limits<double>::infinity(), mass);
     auto flux =
         torch::zeros({1 + ny, packet.size(1), packet.size(2), packet.size(3)},
                      packet.options());
-    faces(flux, 0)[0].copy_(moved - species.sum(0));
-    faces(flux, 0).narrow(0, 1, ny).copy_(species);
+    faces(flux, 0)[0].copy_(torch::where(pole, mark, moved - species.sum(0)));
+    faces(flux, 0).narrow(0, 1, ny).copy_(torch::where(pole, mark, species));
     reg.add(d, "acoustic_filter", rows, flux);
   }
 }

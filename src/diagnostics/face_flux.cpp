@@ -90,8 +90,16 @@ void FaceFluxConsumer::start(MeshBlockImpl const& block, Variables const& vars,
     else
       t = torch::zeros_like(u);
   };
-  for (int d = 0; d < 3; ++d)
-    if (freg.total(d + 1).defined()) zero(_sum.xfer[d]);
+  auto const& coord = *block.pcoord;
+  for (int d = 0; d < 3; ++d) {
+    if (!freg.total(d + 1).defined()) continue;
+    zero(_sum.xfer[d]);
+    if (!block.phydro->post_acoustic) continue;
+    auto area = d == 0   ? coord.face_area1()
+                : d == 1 ? coord.face_area2()
+                         : coord.face_area3();
+    _pole[d] = area.to(torch::kFloat32).eq(0.).any().item<bool>();
+  }
   if (freg.total(1).defined() && block.phydro->psed &&
       block.phydro->psed->settles())
     zero(_sum.sed);
@@ -109,8 +117,18 @@ void FaceFluxConsumer::observe(MeshBlockImpl const& block,
                                RegisterMonitor const& mon, double dt) {
   if (!_started) return;  // the interval starts at the first make_outputs
   check_block(block);
-  for (int d = 0; d < 3; ++d)
-    if (_sum.xfer[d].defined()) add_rows(_sum.xfer[d], reg.step_field(d + 1));
+  for (int d = 0; d < 3; ++d) {
+    if (!_sum.xfer[d].defined()) continue;
+    TORCH_CHECK(
+        !_pole[d] || !reg.step_field(d + 1)[IDN].isinf().any().item<bool>(),
+        "Output type 'face_flux': dynamics.acoustic-filter moved mass through "
+        "an x",
+        d + 1,
+        " face of zero area (a pole), which cannot be recorded per area. This "
+        "happens with a periodic boundary there; use a reflecting one, or "
+        "remove this output.");
+    add_rows(_sum.xfer[d], reg.step_field(d + 1));
+  }
   if (_sum.sed.defined()) add_rows(_sum.sed, reg.step_part(1, kSettling));
   _sum.limiter.add_(block.limiter_ledger->step());
   _sum.limiter_amount.add_(block.limiter_ledger->amount());

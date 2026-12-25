@@ -94,8 +94,9 @@ $$f_{ij}=\lambda\,\mu'\,\mathrm{clamp}(r_j-r_i)\,\min(1,V_j/V_i),\qquad
 V_if_{ij}=-V_jf_{ji}=\lambda\mu'\,\mathrm{clamp}(r_j-r_i)\,\min(V_i,V_j)\equiv m_f ,$$
 
 split into dry air and species by the donor's mass fractions. $r$, the donor limits and $V$ in the ghosts are the
-neighbour's own values, so $m_f$ is one number per face. The register's total takes $m_f/(A_f\Delta t)$, and the fold
-of section 1 weighs it as it weighs the transport. With $q_f=|m_f|/(A_f\Delta t)$ per row, $n_s$ species,
+neighbour's own values, so $m_f$ is one number per face. The register's total takes $m_f/(A_f\Delta t)$, or 0 where
+$A_f=0$ and so $m_f=0$ (a pole), and the fold of section 1 weighs it as it weighs the transport. With
+$q_f=|m_f|/(A_f\Delta t)$ per row, $n_s$ species,
 $Q_c=\Sigma_fA_fq_f$ over the faces of cell $c$, and $P_c$ now the transport alone:
 
 - **In the cell.** The kernel forms $f_{ij}$ with 5 roundings and a species share with 6. The dry share subtracts

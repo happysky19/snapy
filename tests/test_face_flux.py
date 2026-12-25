@@ -46,6 +46,7 @@ ICY = 5
 # src/hydro/acoustic_filter.h:93: a species whose mass fraction is below it does
 # not limit the acoustic filter's other transfers (#464)
 TRACE = 2.**-52
+POLAR_DT = 0.01  # s, far below the time step limit of the polar deck
 
 
 def load(name):
@@ -164,15 +165,21 @@ class Bound:
     """the worst case of docs/derivations/face-flux-budget.md, per cell and per
     face, summed stage by stage beside the run"""
 
-    def __init__(self, run, fp32=False, twin=None):
+    def __init__(self, run, fp32=False, twin=None, files=None):
         """twin: the same run without the output, whose register totals lack the
-        acoustic filter's transfers"""
+        acoustic filter's transfers; files: read the grid there (a spherical-polar
+        one has no accessor in Python)"""
         self.run, self.fp32, self.eps = run, fp32, 2.**-24 if fp32 else 2.**-53
         self.twin, self.moved = twin, {}  # {rank: the filter's part of xfer1..3}
         w1 = [w[1] for w in run.weights]
         self.later = [float(np.prod(w1[s + 1:])) for s in range(len(w1))]
         self.cell, self.gross, self.area, self.vol = [], [], [], []
-        for b in run.blocks:
+        for r, b in enumerate(run.blocks):
+            if files:
+                self.vol.append(torch.tensor(files[r]["vol"], device=run.device))
+                self.area.append([torch.tensor(files[r][f"area{d}"], device=run.device)
+                                  for d in (1, 2, 3)])
+                continue
             c = b.module("coord")
             self.vol.append(owned(b, c.cell_volume()).double())
             self.area.append([owned(b, getattr(c, f"face_area{d}")(), d).double()
@@ -531,6 +538,104 @@ def reached(device):
     print(f"  {device}: {hits} of {cells} cells lose a cloud below {TRACE:.1e} of the mass")
     print(f"  {device}: the stress cap changes the horizontal momentum fluxes by {cap:.1e} and no "
           f"mass flux, the mirrored walls the implicit mass transfer by {mirror:.1e}")
+
+
+def polar_deck(face_flux=True, implicit=0, x2="reflecting"):
+    """a spherical-polar grid whose first x2 faces lie on the pole, filter on"""
+    d = sphere_deck(face_flux=face_flux, budget=True, dt=POLAR_DT, cfl=1.2, implicit=implicit)
+    d["geometry"].update({
+        "type": "spherical-polar",
+        "bounds": {"x1min": 6.0e6, "x1max": 6.02e6, "x2min": 0., "x2max": 1.,
+                   "x3min": 0., "x3max": 2 * float(np.pi)},
+        "cells": {"nx1": 10, "nx2": 8, "nx3": 24, "nghost": 3}})
+    d["distribute"] = {"layout": "slab", "nb2": 1, "nb3": 1, "blocks_per_process": 1,
+                       "verbose": False}
+    d["boundary-condition"]["external"] = {
+        f"x{n}-{side}": kind for n, kind in ((1, "reflecting"), (2, x2), (3, "periodic"))
+        for side in ("inner", "outer")}
+    return d
+
+
+def polar_state(run):
+    """a pressure that varies in x2 and x3, so the filter acts, and x1 winds"""
+    c = dict(run.blocks[0].module("coord").named_buffers())
+    x3, x2, x1 = torch.meshgrid(*(c[f"x{d}v"].double().cpu() for d in (3, 2, 1)),
+                                indexing="ij")
+    w = torch.zeros((ICY + 3,) + tuple(x1.shape), dtype=torch.float64)
+    w[0] = 1.16 * torch.exp(-(x1 - 6.0e6) * 1.16 * 10. / 1.0e5) \
+        * (1. + 0.01 * torch.cos(3 * x2) * (1. + 0.1 * torch.cos(x3)))
+    w[4] = w[0] / 1.16 * 1.0e5
+    w[1] = 0.5 * torch.sin(np.pi * (x1 - 6.0e6) / 2.0e4) * torch.cos(2 * x2)
+    w[5], w[6], w[7] = 0.01, 0.002, 0.004
+    out = run.mesh.initialize([{"hydro_w": w.to(run.device)}])
+    return out[0] if isinstance(out, tuple) else out
+
+
+def pole(device, implicit=0):
+    """the filter's transfer through a pole's faces, whose area is exactly zero, is
+    zero: the output, the budget of the whole domain and the budget output are finite"""
+    import netCDF4
+
+    what = f"{device} pole" + (f" vic{implicit}" if implicit else "")
+    run, twin = (Run(polar_deck(on, implicit), device) for on in (True, False))
+    state, plain = polar_state(run), polar_state(twin)
+    run.mesh.make_outputs(state, 0.)
+    twin.mesh.make_outputs(plain, 0.)
+    # rounding decides whether the first face lies on the pole exactly
+    area = run.file(0)[0]["area2"][:, 0]
+    assert (area == 0.).all(), (what, "the pole faces have an area", abs(area).max())
+    bound = Bound(run, twin=twin, files=run.file(0))
+    for s in range(3):
+        bound("before", s, POLAR_DT, state)
+        run.mesh.forward(state, POLAR_DT, s)
+        twin.mesh.forward(plain, POLAR_DT, s)
+        assert all(torch.equal(state[0][k], plain[0][k]) for k in ("hydro_u", "hydro_w")), \
+            (what, "the output changed the state")
+        bound("after", s, POLAR_DT, state)
+    assert run.mesh.check_redo(state) == 0 and twin.mesh.check_redo(plain) == 0
+    run.mesh.make_outputs(state, POLAR_DT)
+    blocks = run.file(1)
+    b, everywhere = blocks[0], {0: np.ones(blocks[0]["vol"].shape, bool)}
+    bad = [f"xfer{d}_{row}: {(~np.isfinite(b[f'xfer{d}_{row}'])).sum()}"
+           for d in (1, 2, 3) for row in oracle.rows(b)
+           if not np.isfinite(b[f"xfer{d}_{row}"]).all()]
+    assert not bad, (what, "values that are not finite", bad)
+    assert (b["area2"][:, 0] == 0.).all() and all(
+        (b[f"xfer2_{row}"][:, 0] == 0.).all() for row in oracle.rows(b))
+    worst = 0.
+    for row in oracle.rows(b):
+        R, _ = oracle.residual(blocks, everywhere, row)
+        B = sum(bound.of(blocks, everywhere, row))
+        worst = max(worst, abs(R) / B)
+        assert np.isfinite(R) and gated(blocks) and abs(R) <= B, (what, row, R, B)
+    with netCDF4.Dataset(os.path.join(run.dir, "ff.budget.nc")) as nc:
+        nc.set_auto_mask(False)
+        assert np.isfinite(nc["boundary"][:]).all(), (what, "budget boundary", nc["boundary"][-1])
+    # the filter did act: its transfers through the other x2 faces are in the file
+    assert bound.moved[0][1].abs().max() > 0
+    run.close()
+    twin.close()
+    print(f"  {what}: {area.size} faces of zero area record zero; whole-domain worst "
+          f"|R|/B {worst:.4f}")
+
+
+def pole_transfer(device):
+    """a periodic x2 boundary moves mass through the pole's faces, which no transfer
+    per area can record: the accepted step stops the run, before a file is written"""
+    run = Run(polar_deck(x2="periodic"), device)
+    state = polar_state(run)
+    run.mesh.make_outputs(state, 0.)
+    assert (run.file(0)[0]["area2"][:, 0] == 0.).all()
+    for s in range(3):
+        run.mesh.forward(state, POLAR_DT, s)
+    try:
+        run.mesh.check_redo(state)
+    except RuntimeError as e:
+        assert "moved mass through an x2 face of zero area" in str(e), str(e)[:400]
+    else:
+        raise AssertionError("a transfer through a face of zero area was not refused")
+    run.close()
+    print(f"  {device}: a transfer through a face of zero area stops the run")
 
 
 def dry_floor(device):
@@ -1048,6 +1153,9 @@ def main():
     acoustic(device, execution=modes[0], implicit=9)
     acoustic(device, execution=modes[0], implicit=9, cfl=1.5)  # #450 caps a stress
     reached(device)
+    for implicit in (0, 9):  # with it the filter moves mass in x2 and x3 only
+        pole(device, implicit)
+    pole_transfer(device)
     runs = [acoustic(device, execution=m, form="float32") for m in modes]  # reported
     same(runs[0], runs[-1], f"{device} filter, FP32 state: {modes[0]} and {modes[-1]}")
     dry_floor(device)

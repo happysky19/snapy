@@ -49,6 +49,10 @@ class FaceFluxConsumer : public Consumer {
 
  private:
   bool _started = false;
+  //! the acoustic filter posts to x<d+1> faces of zero area (a pole), which
+  //! hold +inf if it moved mass there; read once per accepted step, and only
+  //! on such a grid
+  std::array<bool, 3> _pole = {false, false, false};
   FaceFluxRecord _sum, _record;
 };
 
