@@ -21,6 +21,7 @@ import glob
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -801,10 +802,16 @@ def worker(case, device, out):
         json.dump(where, f)
 
 
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def launch(case, device, backend, out):
     """the deck on two processes; {block: process}. Either process's failure, or
     a hang, fails the test and leaves no process behind"""
-    from test_rank_capture import free_port, kill_tree
+    from test_rank_capture import kill_tree
 
     for attempt in range(3):  # another process may take the port first
         dirs = [os.path.join(out, f"{attempt}p{p}") for p in range(2)]
