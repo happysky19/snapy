@@ -81,9 +81,9 @@ species transfers of the correction enter the register as a prefix sum over the 
 do not count. It is small where the species is present in the box: the posted transfers, prefix sum included, gave at
 most $2\times10^{-6}$ of $R$ with 1 s steps and 0.15% with 60 s steps (CPU). $R$ then stays near 0.03 of $B$, as in the
 explicit runs, because the Runge-Kutta combine dominates. Exception: where a species has almost left the box but
-remains lower in the column, the rounding of the implicit correction's prefix sum can dominate the residual and exceed
-this bound (for example, 14.6 times for settled rain with 60 s steps in the perturbation form). This is round-off, not
-a missing transfer.
+remains lower in the column, the rounding of the implicit correction's species prefix sum can dominate the residual and
+exceed this bound. For settled rain with 60 s steps it reached tens of times the bound, which is an example and not a
+limit. This is round-off, not a missing transfer.
 
 ## 5. Acoustic filter, 3-D grids
 

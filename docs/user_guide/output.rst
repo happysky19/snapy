@@ -322,9 +322,10 @@ face and -1 on its lower one. The residual is round-off;
 ``docs/derivations/face-flux-budget.md`` bounds it, for one output interval,
 for an FP64 and for an FP32 state. Exception: where a species has almost left
 the box but remains lower in the column, the rounding of the implicit
-correction's prefix sum can dominate the residual and exceed this bound (for
-example, 14.6 times for settled rain with 60 s steps in the perturbation form).
-This is round-off, not a missing transfer. With ``implicit-precision: float32`` on an
+correction's species prefix sum can dominate the residual and exceed this bound.
+For settled rain with 60 s steps it reached tens of times the bound, which is an
+example and not a limit. This is round-off, not a missing transfer. With
+``implicit-precision: float32`` on an
 FP64 state it is the round-off of that FP32 solve. Measured, relative to the
 mass in the box: 5e-12 to 5e-11 with 1 s steps in our tests, and in review runs
 1.7e-11 with 1 s steps, 1.0e-12 to 3.4e-11 with 5 s steps and 1.5e-9 with 10 s
