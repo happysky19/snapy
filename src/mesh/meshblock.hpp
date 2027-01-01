@@ -253,8 +253,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   double initialize(Variables& vars, char const* restart_file = nullptr);
   void initialize_local(Variables& vars);
   bool has_radiating_boundary() const;
+  //! \param after_exchange only the outflow ghosts beside the side ghosts that
+  //!        exchange_ghost_zones has just filled: the call before the exchange
+  //!        took them from the old side ghosts
   void apply_boundaries(Variables& vars, torch::Tensor hydro,
-                        torch::Tensor tracers = {}, bool primitive = false);
+                        torch::Tensor tracers = {}, bool primitive = false,
+                        bool after_exchange = false);
 
   //! Mesh-owned initialization path that preserves multi-block exchange order.
   void initialize_under_mesh(Variables& vars);

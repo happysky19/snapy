@@ -648,6 +648,8 @@ snapy_add_python_test(test_sk4_chemistry_source TIMEOUT 600 LABELS "python;mesh;
 snapy_add_python_test(test_sk4_mesh_chemistry TIMEOUT 600 LABELS "python;mesh;eos;kinetics")
 # A Mesh runs chemistry in the bare block's order relative to the axial closure
 snapy_add_python_test(test_mesh_chemistry_order TIMEOUT 600 LABELS "python;mesh;eos;kinetics")
+# An open x1 boundary forms its ghosts beside the side ghosts again after the exchange
+snapy_add_python_test(test_outflow_side_ghosts TIMEOUT 600 LABELS "python;mesh;exchange;kinetics")
 snapy_add_python_test(test_eos_temp2inteng TIMEOUT 60 LABELS "python;eos")
 # a submodule handle (block.module("hydro.eos")) keeps its block alive
 snapy_add_python_test(test_module_outlives_block TIMEOUT 120 LABELS "python;eos")

@@ -64,6 +64,23 @@ struct PostedWorks : CommWork {
 };
 }  // namespace
 
+// false where the exchange owns the face's ghosts (periodic, a neighbour, or a
+// cubed-sphere horizontal face)
+static bool is_wall_face(MeshBlockOptions const& options, int face) {
+  auto const& fns = options->bfuncs();
+  auto const& names = options->bcnames();
+  if (face < 0 || face >= static_cast<int>(fns.size()) || !fns[face])
+    return false;
+  // Cubed-sphere horizontal custom callbacks are built-in no-ops:
+  // exchange owns these faces and their radial wall intersections.
+  // Check callback identity, not its name, to retain genuine custom BCs.
+  if (options->layout()->is_cubed_sphere() && face >= 2 &&
+      is_custom_noop(fns[face]))
+    return false;
+  return !(static_cast<size_t>(face) < names.size() &&
+           names[face].compare(0, 8, "periodic") == 0);
+}
+
 void MeshBlockImpl::exchange(Variables& vars, SyncOptions const& opts) const {
   // A subdivided cubed-sphere panel packs its cross-panel strip EXTENDED into
   // its own tangential halo (cs_interp_margin), and that halo is only written
@@ -181,8 +198,8 @@ void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {
   // Tangential exchange fills face ghosts but not corners (skip_corner).
   // Re-apply each installed wall function on the slabs exchange owns in the
   // other directions, so the corner matches the updated column. A physical
-  // tangential face already wrote that corner. Outflow is not reapplied: its
-  // background must match the full block and it needs primitives (#264).
+  // tangential face already wrote that corner. Outflow needs primitives and a
+  // background that matches the full block (#264): apply_boundaries below.
   // The x2/x3 walls are included (C8.gauge): fill_corners synthesizes a seam
   // x wall corner from the edge strips, where an undivided block has the
   // wall's own ghost of the column, so without this the corner, and the
@@ -195,18 +212,7 @@ void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {
     op.nghost(ng);
     op.eos = phydro->peos.get();
     op.coord = pcoord.get();
-    auto physical = [&](int face) {
-      if (face < 0 || face >= static_cast<int>(fns.size()) || !fns[face])
-        return false;
-      // Cubed-sphere horizontal custom callbacks are built-in no-ops:
-      // exchange owns these faces and their radial wall intersections.
-      // Check callback identity, not its name, to retain genuine custom BCs.
-      if (options->layout()->is_cubed_sphere() && face >= 2 &&
-          is_custom_noop(fns[face]))
-        return false;
-      return !(static_cast<size_t>(face) < names.size() &&
-               names[face].compare(0, 8, "periodic") == 0);
-    };
+    auto physical = [&](int face) { return is_wall_face(options, face); };
     auto refresh = [&](torch::Tensor field, int type) {
       if (!field.defined() || field.numel() == 0) return;
       op.type(type);
@@ -251,6 +257,9 @@ void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {
     refresh(hydro_u, kConserved);
     refresh(scalar_s, kScalar);
   }
+  if (has_radiating_boundary())
+    apply_boundaries(vars, hydro_u, scalar_s, /*primitive=*/false,
+                     /*after_exchange=*/true);
 
   if (pscalar->nvar() > 0) {
     reflect_tracer_ratios(*this, hydro_u, scalar_s);
@@ -270,7 +279,22 @@ bool MeshBlockImpl::has_radiating_boundary() const {
 }
 
 void MeshBlockImpl::apply_boundaries(Variables& vars, torch::Tensor hydro,
-                                     torch::Tensor tracers, bool primitive) {
+                                     torch::Tensor tracers, bool primitive,
+                                     bool after_exchange) {
+  // the slabs of side ghosts {dimension, start} the exchange owns
+  std::vector<std::pair<int, int>> sides;
+  if (after_exchange) {
+    int ng = pcoord->options->nghost();
+    for (int dim = 1; dim <= 3; ++dim) {
+      if (hydro.size(dim) == 1) continue;
+      int inner = (3 - dim) * 2;
+      if (!is_wall_face(options, inner)) sides.push_back({dim, 0});
+      if (!is_wall_face(options, inner + 1))
+        sides.push_back({dim, static_cast<int>(hydro.size(dim)) - ng});
+    }
+    if (sides.empty()) return;
+  }
+
   BoundaryFuncOptions op;
   op.nghost(pcoord->options->nghost());
   op.eos = phydro->peos.get();
@@ -304,9 +328,16 @@ void MeshBlockImpl::apply_boundaries(Variables& vars, torch::Tensor hydro,
     for (int f : pending_faces) {
       int dim = 3 - f / 2, ng = op.nghost();
       int start = f % 2 ? hydro.size(dim) - ng : 0;
-      hydro.narrow(dim, start, ng).copy_(u.narrow(dim, start, ng));
-      if (has_tracers)
-        tracers.narrow(dim, start, ng).copy_(s.narrow(dim, start, ng));
+      auto put = [&](torch::Tensor to, torch::Tensor from) {
+        to = to.narrow(dim, start, ng);
+        from = from.narrow(dim, start, ng);
+        if (!after_exchange) to.copy_(from);
+        for (auto [side, at] : sides)
+          if (side != dim)
+            to.narrow(side, at, ng).copy_(from.narrow(side, at, ng));
+      };
+      put(hydro, u);
+      if (has_tracers) put(tracers, s);
     }
     pending_faces.clear();
   };
@@ -315,6 +346,7 @@ void MeshBlockImpl::apply_boundaries(Variables& vars, torch::Tensor hydro,
     auto const& fn = options->bfuncs()[f];
     int dim = 3 - f / 2;
     if (!fn || hydro.size(dim) == 1) continue;
+    if (after_exchange && !is_outflow(fn)) continue;  // refreshed already
     if (radiating && is_outflow(fn)) {
       if (primitive) {
         w = hydro;
