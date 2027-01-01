@@ -47,6 +47,16 @@ void ChemistrySource::forward(MeshBlockImpl& block, Variables& vars,
   // Leave the block's primitives and its phase solver in their own dtype.
   w = w.to(thermo_y->inv_mu.scalar_type());
   auto temp = peos->compute("W->T", {w});
+  // The interior cells only: every step is cell by cell, and the boundaries and
+  // the exchange fill the ghosts of hydro_u before the next stage reads them.
+  // The temperature comes from the whole block, whose shape an EOS may cache.
+  auto interior = block.part({0, 0, 0}, PartOptions().exterior(false));
+  if (!block.eb_geometry()) {
+    temp = temp.index(
+        block.part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
+    // packed: Y->X rounds differently on a strided view of the block
+    w = w.index(interior).contiguous();
+  }
   auto pres = w[IPR];
   auto xfrac = thermo_y->compute("Y->X", {w.narrow(0, ICY, ny)});
   auto conc = thermo_x->compute("TPX->V", {temp, pres, xfrac});
@@ -70,7 +80,7 @@ void ChemistrySource::forward(MeshBlockImpl& block, Variables& vars,
     species.copy_(
         flat.index_copy(1, ids, next.to(species.options())).view_as(species));
   } else {
-    species.add_(increment);
+    species.index(interior).add_(increment);
   }
   // the register posts (cell_amount "chem.<species>", the element stock,
   // K.rst 3.5) arrive with lane I's I-4 posts

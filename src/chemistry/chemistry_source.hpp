@@ -25,8 +25,9 @@ using Variables = std::map<std::string, torch::Tensor>;
 //! reaction sub-options stay shared) and the block's thermo options;
 //! afterwards read-only. forward() is the pin step of
 //! examples/run_hydro.cpp:171-198: FP64 rates, Jacobian and one implicit
-//! step; only the species rows of hydro_u change (by del_rho), the energy
-//! row does not, so the heat of reaction appears through the composition.
+//! step; only the species rows of hydro_u change (by del_rho), in the interior
+//! cells, the energy row does not, so the heat of reaction appears through the
+//! composition. The ghost cells keep the state from before the chemistry.
 //! An empty stoichiometry is a no-op (run_hydro.cpp:177).
 class ChemistrySource {
  public:
